@@ -34,12 +34,12 @@ func Main() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 	connString := flag.Arg(0)
-	if !strings.Contains(connString, "database=") && strings.IndexByte(connString, ' ') < 0 {
+	if connString != "" && !strings.ContainsAny(connString, "=/ ") {
 		connString = "database=" + connString
 	}
 	qConn, err := pgx.Connect(ctx, connString)
 	if err != nil {
-		return fmt.Errorf("connect to %q: %w", connString, err)
+		return errors.New("connect to PostgreSQL: check the connection settings")
 	}
 	defer qConn.Close(context.Background())
 
@@ -70,6 +70,11 @@ func Main() error {
 	if err := indexAttachments(ctx, qConn, iConn, ix, *flagEMLMax, !*flagNoEML); err != nil {
 		return err
 	}
+	if _, err := iConn.Exec(ctx, `DO $$ BEGIN
+		IF to_regclass('mw_tsvec') IS NOT NULL THEN REFRESH MATERIALIZED VIEW CONCURRENTLY mw_tsvec; END IF;
+	END $$`); err != nil {
+		return errors.Join(retryErr, fmt.Errorf("refresh issue search: %w", err))
+	}
 	return retryErr
 }
 
@@ -90,19 +95,15 @@ func indexAttachments(ctx context.Context, qConn, iConn *pgx.Conn, ix *indexer, 
 		// Handled by indexEMLAttachments; do not flatten them into one file.
 		emlFilter = `
 		      COALESCE(lower(A.filename), '') NOT LIKE '%.eml' AND
-		      COALESCE(lower(A.file_type), '') NOT LIKE 'message/rfc822%' AND`
+		      COALESCE(lower(A.file_type), '') NOT LIKE 'message/rfc822%' AND
+		      COALESCE(lower(A.file_type), '') NOT LIKE 'application/eml%' AND`
 	}
-	qry := `SELECT id, folder, diskfile, file_type FROM mantis_bug_file_table A TABLESAMPLE SYSTEM(10) 
+	qry := `SELECT id, folder, diskfile, file_type FROM mantis_bug_file_table A
 		WHERE NOT EXISTS (SELECT 1 FROM mantis_plugin_attachment_search_table X WHERE X.file_id = A.id) AND
 		      NOT EXISTS (SELECT 1 FROM mantis_plugin_attachment_search_source S WHERE S.file_id = A.id) AND` + emlFilter + `
 		      file_type NOT LIKE 'image/%' AND file_type NOT LIKE 'video/%' AND file_type NOT LIKE 'application/x-executable%' AND
 		      file_type NOT IN ('application/x-java-archive')
-	UNION
-	SELECT id, folder, diskfile, file_type FROM mantis_bug_file_table A
-		WHERE NOT EXISTS (SELECT 1 FROM mantis_plugin_attachment_search_source S WHERE S.file_id = A.id) AND` + emlFilter + `
-		      file_type NOT LIKE 'image/%' AND file_type NOT LIKE 'video/%' AND file_type NOT LIKE 'application/x-executable%' AND
-		      file_type NOT IN ('application/x-java-archive') AND
-		      A.id > COALESCE((SELECT MAX(file_id) FROM mantis_plugin_attachment_search_table), 0)`
+		ORDER BY A.id`
 	rows, err := qConn.Query(ctx, qry)
 	if err != nil {
 		return fmt.Errorf("%s: %w", qry, err)
@@ -154,8 +155,8 @@ func indexAttachments(ctx context.Context, qConn, iConn *pgx.Conn, ix *indexer, 
 			if err = func() error {
 				for i, c := range content {
 					log.Println(fileID, i, len(c))
-					if _, err := iConn.Exec(ctx, "insQry", fileID, i, buf.Bytes(), c); err != nil {
-						return fmt.Errorf("%s [%d, %d, %q, %d]: %w", iQry, fileID, i, buf.String(), len(c), err)
+					if _, err := tx.Exec(ctx, "insQry", fileID, i, buf.Bytes(), c); err != nil {
+						return fmt.Errorf("index attachment %d chunk %d (%d bytes): %w", fileID, i, len(c), err)
 					}
 				}
 				return nil
@@ -165,7 +166,9 @@ func indexAttachments(ctx context.Context, qConn, iConn *pgx.Conn, ix *indexer, 
 				}
 				break
 			}
-			tx.Rollback(ctx)
+			if rollbackErr := tx.Rollback(ctx); rollbackErr != nil {
+				return errors.Join(err, rollbackErr)
+			}
 			var ec interface{ SQLState() string }
 			if errors.As(err, &ec) && ec.SQLState() == "22021" {
 				break

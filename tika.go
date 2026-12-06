@@ -157,8 +157,15 @@ func splitAt(dest []string, text string, length int) []string {
 			dest = append(dest, s[:i+1])
 			s = s[i+1:]
 		} else {
-			dest = append(dest, s[:length])
-			s = s[length:]
+			end := length
+			for end > 0 && !utf8.RuneStart(s[end]) {
+				end--
+			}
+			if end == 0 {
+				_, end = utf8.DecodeRuneInString(s)
+			}
+			dest = append(dest, s[:end])
+			s = s[end:]
 		}
 	}
 	return append(dest, s)

@@ -67,7 +67,7 @@ func TestIndexMailPostgres(t *testing.T) {
 		if err := conn.QueryRow(ctx, "SELECT count(*) FROM mantis_plugin_attachment_search_part").Scan(&parts); err != nil {
 			t.Fatalf("count parts: %+v", err)
 		}
-		if err := conn.QueryRow(ctx, "SELECT count(*) FROM mantis_plugin_attachment_search_chunk WHERE content LIKE '%Keresesi%'").Scan(&hits); err != nil {
+		if err := conn.QueryRow(ctx, "SELECT count(*) FROM mantis_plugin_attachment_search_chunk C JOIN mantis_plugin_attachment_search_part P ON P.id=C.part_id JOIN mantis_plugin_attachment_search_source S ON S.source_key=P.source_key AND S.raw_hash=P.message_hash WHERE content LIKE '%Keresesi%'").Scan(&hits); err != nil {
 			t.Fatalf("count hits: %+v", err)
 		}
 		if sources != 1 || parts != wantParts || hits != wantHits {
@@ -82,10 +82,10 @@ func TestIndexMailPostgres(t *testing.T) {
 	}
 	assertCounts(3, 1)
 
-	// Changed bytes replace the parts and the searched text.
+	// Changed bytes retain the old parts and replace the searched text.
 	src.raw = []byte(strings.Replace(string(src.raw), "Keresesi szoveg.", "Modositott szoveg.", 1))
 	if err := ix.indexMail(ctx, src); err != nil {
 		t.Fatalf("changed indexMail: %+v", err)
 	}
-	assertCounts(3, 0)
+	assertCounts(6, 0)
 }

@@ -64,8 +64,8 @@ func putBlob(ctx context.Context, tx pgx.Tx, data []byte) (string, error) {
 }
 
 // indexMail replaces the parts of src with a freshly parsed set. Unchanged
-// message bytes are a no-op. Old parts disappear transactionally, so searches
-// never see a half-updated message.
+// message bytes are a no-op. The source points to the current bytes while older part IDs stay
+// available to citations and downloads.
 func (ix *indexer) indexMail(ctx context.Context, src mailSource) error {
 	src.key = sanitizeUTF8(src.key)
 	src.title = sanitizeUTF8(src.title)
@@ -122,11 +122,6 @@ func (ix *indexer) indexMail(ctx context.Context, src mailSource) error {
 		src.key, src.kind, src.bugID, src.fileID, sourceHash, src.title); err != nil {
 		return fmt.Errorf("save source %q: %w", src.key, err)
 	}
-	// Parts are content for the current message only; old versions are replaced.
-	if _, err = tx.Exec(ctx,
-		`DELETE FROM mantis_plugin_attachment_search_part WHERE source_key = $1`, src.key); err != nil {
-		return fmt.Errorf("replace parts of %q: %w", src.key, err)
-	}
 
 	for i := range parts {
 		p := &parts[i]
@@ -150,9 +145,11 @@ func (ix *indexer) indexMail(ctx context.Context, src mailSource) error {
 				(source_key, message_hash, bug_id, locator, parent_locator, title,
 				 source_date, headers, media, status, blob_hash, body, error)
 			 VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11, $12, $13)
-			 RETURNING id`,
+			 ON CONFLICT (source_key, message_hash, locator) DO NOTHING RETURNING id`,
 			src.key, sourceHash, src.bugID, p.loc, p.parent, p.title,
-			p.date, headers, p.media, p.status, blobHash, p.body, p.err).Scan(&partID); err != nil {
+			p.date, headers, p.media, p.status, blobHash, p.body, p.err).Scan(&partID); errors.Is(err, pgx.ErrNoRows) {
+			continue
+		} else if err != nil {
 			return fmt.Errorf("insert part %s of %q: %w", p.loc, src.key, err)
 		}
 		if err := writeChunks(ctx, tx, partID, p.body); err != nil {
@@ -182,7 +179,7 @@ func writeChunks(ctx context.Context, tx pgx.Tx, partID int64, body string) erro
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO mantis_plugin_attachment_search_chunk (part_id, seq, content, tsvec)
 			 VALUES ($1, $2, $3, to_tsvector('hungarian', $3))`,
-			partID, i, chunk); err != nil {
+			partID, i, sanitizeUTF8(chunk)); err != nil {
 			return fmt.Errorf("insert chunk %d of part %d: %w", i, partID, err)
 		}
 	}

@@ -17,6 +17,7 @@ require_api( 'authentication_api.php');
 require_api( 'string_api.php');
 
 require_api( 'http_api.php' );
+require_once( __DIR__ . '/core/source_api.php' );
 
 class AttachmentSearchPlugin extends MantisPlugin {
 
@@ -25,7 +26,7 @@ class AttachmentSearchPlugin extends MantisPlugin {
 		$this->description = 'Search attachments, full text and imported EML parts';	# Short description of the plugin
 		$this->page = '';		   # Default plugin page
 
-		$this->version = '0.1.0';	 # Plugin version string
+		$this->version = '0.2.0';	 # Plugin version string
 		$this->requires = array(	# Plugin dependencies, array of basename => version pairs
 			'MantisCore' => '2.0.0'
 		);
@@ -41,12 +42,14 @@ class AttachmentSearchPlugin extends MantisPlugin {
 			# users with this global access level. Bug-linked parts use the
 			# normal bug view threshold instead.
 			'standalone_threshold' => ADMINISTRATOR,
+			'review_threshold' => MANAGER,
 		);
 	}
 
 	function hooks(): array {
 		return array(
 			'EVENT_MENU_MAIN_FRONT'    => 'sidebar',
+			'EVENT_VIEW_BUG_EXTRA'     => 'similar_issues',
 		);
 	}
 
@@ -61,11 +64,18 @@ class AttachmentSearchPlugin extends MantisPlugin {
 		) );
 	}
 
+	function similar_issues( $p_event, $p_bug_id ) {
+		if( as_can_read_bug( $p_bug_id ) ) {
+			$t_url = plugin_page( 'attachment_search' ) . '&seed=' . (int)$p_bug_id;
+			echo '<p><a href="' . string_attribute( $t_url ) . '">Hasonló ügyek</a></p>';
+		}
+	}
+
 	function init( ) {
 		# These statements are idempotent, but running DDL on every request is
 		# unnecessary. The EML tables belong to the Go indexer (the writing
 		# role), so they are deliberately not created here.
-		if( (int)plugin_config_get( 'schema_version', 0 ) >= 2 ) {
+		if( (int)plugin_config_get( 'schema_version', 0 ) >= 3 ) {
 			return;
 		}
 		foreach( array(
@@ -91,6 +101,7 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS mw_tsvec AS
          INNER JOIN mantis_bugnote_table B ON B.bugnote_text_id = A.id 
 ",
 			"CREATE UNIQUE INDEX IF NOT EXISTS U_mw_tsvec ON mw_tsvec(bug_id, typ, id)", // kell a CONCURRENT REFRESH-hez
+			"CREATE INDEX IF NOT EXISTS mw_tsvec_gin ON mw_tsvec USING GIN (tsvec)",
 		) as $t_qry ) {
 			$t_result = db_query( $t_qry );
 			if( !$t_result ) {
@@ -99,25 +110,25 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS mw_tsvec AS
 		}
 		# The legacy attachment table is created by the Go indexer.
 		if( db_table_exists( 'mantis_plugin_attachment_search_table' ) ) {
-			$t_qry = "GRANT SELECT ON mantis_plugin_attachment_search_table TO public";
+			$t_qry = "REVOKE SELECT ON mantis_plugin_attachment_search_table FROM PUBLIC";
 			if( !db_query( $t_qry ) ) {
 				db_error( $t_qry );
 			}
 		}
-		$t_qry = "GRANT SELECT ON mw_tsvec TO public";
+		$t_qry = "REVOKE SELECT ON mw_tsvec FROM PUBLIC";
 		if( !db_query( $t_qry ) ) {
 			db_error( $t_qry );
 		}
-		plugin_config_set( 'schema_version', 2 );
+		plugin_config_set( 'schema_version', 3, NO_USER, ALL_PROJECTS );
   	}
 
-	function do_query( $p_query, $p_limit = 10 ) {
-		//$this->init();
+	function do_query( $p_query, $p_limit = 10, $p_exclude_bug = 0, $p_dismissed = array(), $p_project = 0 ) {
 		
 		$p_limit = (int)($p_limit);
 		if( !$p_limit || $p_limit < 1 ) {
 			$p_limit = 10;
 		}
+		$p_limit = min( 100, $p_limit );
 		# Highlight markers are replaced with <b> after HTML-escaping the
 		# headline, so document contents cannot inject markup.
 		$t_headline = "ts_headline('hungarian', A.document, query, 'StartSel=[[[HL]]], StopSel=[[[/HL]]], MaxWords=30, MinWords=10')";
@@ -140,9 +151,11 @@ UNION ALL
 SELECT P.bug_id, 'P' AS typ, P.id AS id, ROUND(ts_rank_cd(C.tsvec, query, 16)*100) AS rank, 
        C.content AS document
   FROM mantis_plugin_attachment_search_chunk C
-       INNER JOIN mantis_plugin_attachment_search_part P ON P.id = C.part_id, query
+       INNER JOIN mantis_plugin_attachment_search_part P ON P.id = C.part_id
+       INNER JOIN mantis_plugin_attachment_search_source S ON S.source_key = P.source_key AND S.raw_hash = P.message_hash, query
   WHERE C.tsvec @@ query AND P.status = 'ok'";
 		}
+		db_param_push();
 		$t_qry = "
 WITH query AS (SELECT websearch_to_tsquery('hungarian', " . db_param() . ") AS query)
 SELECT A.*, " . $t_headline . " AS headline
@@ -167,26 +180,48 @@ SELECT A.bug_id, A.typ, A.id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank,
   FROM mw_tsvec A INNER JOIN mantis_bug_text_table B ON B.id = A.id, query
   WHERE A.tsvec @@ query AND A.typ = 'Ts'
 UNION ALL
-SELECT A.bug_id, A.typ, A.id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank, 
+SELECT A.bug_id, A.typ, N.id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank,
        B.note AS document
-  FROM mw_tsvec A INNER JOIN mantis_bugnote_text_table B ON B.id = A.id, query
+  FROM mw_tsvec A INNER JOIN mantis_bugnote_text_table B ON B.id = A.id
+       INNER JOIN mantis_bugnote_table N ON N.bugnote_text_id = B.id AND N.bug_id = A.bug_id, query
   WHERE A.tsvec @@ query AND A.typ = 'N'" . $t_legacy . $t_parts . "
-  ORDER BY rank DESC, bug_id DESC 
-  LIMIT " . $p_limit . ") A, query";
+) A, query
+ORDER BY rank DESC, bug_id DESC, typ, id";
 
 		$t_result = db_query( $t_qry, array( $p_query ) );
 		if( !$t_result ) {
 			return db_error( $t_qry );
 		}
 		$t_rows = array();
+		$t_groups = array();
+		$t_seen = array();
 		while( TRUE ) {
 			$t_row = db_fetch_array( $t_result );
 			if( !$t_row ) {
 				break;
 			}
-			$t_rows[] = $t_row;
+			$t_kind = $t_row['typ'];
+			$t_id = (int)$t_row['id'];
+			$t_bug_id = (int)$t_row['bug_id'];
+			$t_key = $t_kind . ':' . $t_id;
+			$t_part = $t_kind === 'P' ? as_get_part( $t_id ) : null;
+			$t_group = $t_bug_id ? 'bug:' . $t_bug_id : 'mail:' . ( $t_part['source_key'] ?? '' );
+			if( ( $p_exclude_bug && $p_exclude_bug === $t_bug_id ) ||
+				isset( $p_dismissed[$t_key] ) || isset( $t_seen[$t_key] ) ||
+				( !isset( $t_groups[$t_group] ) && count( $t_groups ) >= $p_limit ) ||
+				( $t_groups[$t_group] ?? 0 ) >= 3 ||
+				!as_can_read_result( $t_kind, $t_bug_id, $t_id, $t_part ) ) {
+				continue;
+			}
+			if( $p_project && $t_bug_id && (int)bug_get_field( $t_bug_id, 'project_id' ) !== $p_project ) {
+				continue;
+			}
+			$t_seen[$t_key] = true;
+			$t_groups[$t_group] = ( $t_groups[$t_group] ?? 0 ) + 1;
+			$t_row['group'] = $t_group;
+			$t_rows[$t_group][] = $t_row;
 		}
-		return $t_rows;
+		return $t_rows ? array_merge( ...array_values( $t_rows ) ) : array();
 	}
 }
 

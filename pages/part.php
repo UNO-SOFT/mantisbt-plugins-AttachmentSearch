@@ -14,6 +14,8 @@ require_api( 'access_api.php' );
 require_api( 'gpc_api.php' );
 require_api( 'string_api.php' );
 
+require_once( dirname( __DIR__ ) . '/core/source_api.php' );
+
 auth_ensure_user_authenticated();
 
 if( !db_table_exists( 'mantis_plugin_attachment_search_part' ) ) {
@@ -21,28 +23,10 @@ if( !db_table_exists( 'mantis_plugin_attachment_search_part' ) ) {
 }
 
 $f_id = gpc_get_int( 'id', 0 );
-$t_row = false;
-if( $f_id > 0 ) {
-	$t_result = db_query(
-		'SELECT P.*, S.source_kind, S.title AS source_title, S.file_id
-		   FROM mantis_plugin_attachment_search_part P
-		   INNER JOIN mantis_plugin_attachment_search_source S ON S.source_key = P.source_key
-		  WHERE P.id = ' . db_param(),
-		array( $f_id )
-	);
-	if( $t_result ) {
-		$t_row = db_fetch_array( $t_result );
-	}
-}
-if( !$t_row ) {
+$t_row = as_get_part( $f_id );
+$t_bug_id = (int)( $t_row['bug_id'] ?? 0 );
+if( !as_can_read_result( 'P', $t_bug_id, $f_id, $t_row ) ) {
 	access_denied();
-}
-
-$t_bug_id = (int)$t_row['bug_id'];
-if( $t_bug_id > 0 ) {
-	access_ensure_bug_level( config_get( 'view_bug_threshold' ), $t_bug_id );
-} else {
-	access_ensure_global_level( (int)plugin_config_get( 'standalone_threshold', ADMINISTRATOR ) );
 }
 
 $t_title = $t_row['title'] !== '' ? $t_row['title'] : $t_row['locator'];
@@ -70,7 +54,8 @@ $t_raw_url = plugin_page( 'part_raw' ) . '&id=' . $f_id;
 	<dt>Media</dt><dd><?php echo htmlspecialchars( $t_row['media'], ENT_QUOTES, 'UTF-8' ); ?></dd>
 <?php } ?>
 	<dt>Status</dt><dd><?php echo htmlspecialchars( $t_row['status'], ENT_QUOTES, 'UTF-8' ); ?>
-		<a href="<?php echo htmlspecialchars( $t_raw_url, ENT_QUOTES, 'UTF-8' ); ?>">download raw</a></dd>
+		<a href="<?php echo htmlspecialchars( $t_raw_url, ENT_QUOTES, 'UTF-8' ); ?>">download raw</a>
+		<a href="<?php echo string_attribute( $t_raw_url . '&source=1' ); ?>">original EML</a></dd>
 <?php if( $t_row['status'] !== 'ok' && $t_row['error'] !== '' ) { ?>
 	<dt>Error</dt><dd><?php echo htmlspecialchars( $t_row['error'], ENT_QUOTES, 'UTF-8' ); ?></dd>
 <?php } ?>

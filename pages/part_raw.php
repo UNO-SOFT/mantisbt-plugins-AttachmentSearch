@@ -13,6 +13,8 @@ require_api( 'authentication_api.php' );
 require_api( 'access_api.php' );
 require_api( 'gpc_api.php' );
 
+require_once( dirname( __DIR__ ) . '/core/source_api.php' );
+
 auth_ensure_user_authenticated();
 
 if( !db_table_exists( 'mantis_plugin_attachment_search_blob' ) ) {
@@ -20,28 +22,10 @@ if( !db_table_exists( 'mantis_plugin_attachment_search_blob' ) ) {
 }
 
 $f_id = gpc_get_int( 'id', 0 );
-$t_row = false;
-if( $f_id > 0 ) {
-	$t_result = db_query(
-		'SELECT P.title, P.media, P.bug_id, B.bytes
-		   FROM mantis_plugin_attachment_search_part P
-		   INNER JOIN mantis_plugin_attachment_search_blob B ON B.hash = P.blob_hash
-		  WHERE P.id = ' . db_param(),
-		array( $f_id )
-	);
-	if( $t_result ) {
-		$t_row = db_fetch_array( $t_result );
-	}
-}
-if( !$t_row ) {
+$t_row = as_get_part( $f_id );
+$t_bug_id = (int)( $t_row['bug_id'] ?? 0 );
+if( !as_can_read_result( 'P', $t_bug_id, $f_id, $t_row ) ) {
 	access_denied();
-}
-
-$t_bug_id = (int)$t_row['bug_id'];
-if( $t_bug_id > 0 ) {
-	access_ensure_bug_level( config_get( 'view_bug_threshold' ), $t_bug_id );
-} else {
-	access_ensure_global_level( (int)plugin_config_get( 'standalone_threshold', ADMINISTRATOR ) );
 }
 
 $t_name = basename( (string)$t_row['title'] );
@@ -49,10 +33,20 @@ if( $t_name === '' || $t_name === '.' || $t_name === '..' ) {
 	$t_name = 'part';
 }
 $t_name = str_replace( array( '"', "\r", "\n" ), '_', $t_name );
-$t_media = $t_row['media'] !== '' ? $t_row['media'] : 'application/octet-stream';
-$t_bytes = (string)$t_row['bytes'];
+$t_source = gpc_get_bool( 'source', false );
+db_param_push();
+$t_result = db_query( "SELECT encode(bytes, 'base64') AS data FROM mantis_plugin_attachment_search_blob
+	WHERE hash = " . db_param(), array( $t_source ? $t_row['message_hash'] : $t_row['blob_hash'] ) );
+$t_blob = db_fetch_array( $t_result );
+if( !$t_blob ) {
+	access_denied();
+}
+$t_bytes = base64_decode( $t_blob['data'] );
+if( $t_source ) {
+	$t_name = 'original.eml';
+}
 
-header( 'Content-Type: ' . $t_media );
+header( 'Content-Type: application/octet-stream' );
 header( 'Content-Disposition: attachment; filename="' . $t_name . '"' );
 header( 'X-Content-Type-Options: nosniff' );
 header( 'Content-Length: ' . strlen( $t_bytes ) );

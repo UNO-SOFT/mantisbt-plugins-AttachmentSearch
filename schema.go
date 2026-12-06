@@ -71,11 +71,14 @@ var schemaStatements = []string{
 	`CREATE INDEX IF NOT EXISTS mantis_plugin_attachment_search_chunk_idx_tsvec
 		ON mantis_plugin_attachment_search_chunk USING GIN (tsvec)`,
 
-	`GRANT SELECT ON mantis_plugin_attachment_search_table TO mantis,public`,
+	`REVOKE SELECT ON mantis_plugin_attachment_search_table, mantis_plugin_attachment_search_blob,
+		mantis_plugin_attachment_search_source, mantis_plugin_attachment_search_part,
+		mantis_plugin_attachment_search_chunk FROM PUBLIC`,
+	`GRANT SELECT ON mantis_plugin_attachment_search_table TO mantis`,
 	`GRANT SELECT ON mantis_plugin_attachment_search_blob,
 		mantis_plugin_attachment_search_source,
 		mantis_plugin_attachment_search_part,
-		mantis_plugin_attachment_search_chunk TO mantis,public`,
+		mantis_plugin_attachment_search_chunk TO mantis`,
 }
 
 func ensureSchema(ctx context.Context, conn *pgx.Conn) error {
