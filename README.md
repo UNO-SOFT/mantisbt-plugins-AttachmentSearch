@@ -1,0 +1,142 @@
+# Mantis AttachmentSearch
+
+Full-text search for MantisBT attachments, bug text and — since 0.1.0 — email
+messages (`.eml` / `message/rfc822`) imported from Mantis itself or from a
+mail archive directory / ZIP.
+
+The repository contains two cooperating pieces:
+
+* `AttachmentSearch.php` and `pages/` — a Mantis 2.x plugin that adds the
+  search page and a viewer for individual MIME parts.
+* `main.go` and friends — a Go indexer that extracts text with Apache Tika and
+  writes it to the Mantis PostgreSQL database.
+
+The indexer is intentionally a separate process: Tika is slow and runs best
+outside PHP request handling, and the Mantis database user needs only `SELECT`
+for the plugin.
+
+## Legacy attachment search
+
+The indexer walks `mantis_bug_file_table`, sends each file to Tika
+(`PUT /tika/text`) and stores the extracted text in
+`mantis_plugin_attachment_search_table`, chunked by `seq`. The plugin's
+`mw_tsvec` materialized view covers summaries, bug text fields and bugnotes;
+`do_query()` unions it with the attachment table using
+`websearch_to_tsquery('hungarian', …)`.
+
+## EML import
+
+An attachment whose original file name ends in `.eml` (or whose content type is
+`message/rfc822` / `application/eml`) is parsed instead of being fed to Tika as
+one opaque file. Following the `biztos-kb` importer, every message becomes a set
+of parts:
+
+| Locator | Content |
+| --- | --- |
+| `mime.1.headers` | decoded Subject/From/To/Cc/Date/Message-ID/… |
+| `mime.1` | the root body (plain text or Tika output) |
+| `mime.1/part=N` | multipart child N |
+| `mime.1/part=N.message` | nested `message/rfc822` |
+| `mime.1/part=N.message.headers` | headers of the nested message |
+
+Transfer encodings (base64, quoted-printable) and declared charsets are decoded.
+Text parts are indexed directly; HTML, PDF and office attachments go through
+Tika. OCR is disabled for mail parts (`X-Tika-PDFOcrStrategy: no_ocr`, …), so
+scanned PDFs stay in `retry` status instead of blocking the import.
+
+The original message and every part are stored content-addressed in
+`mantis_plugin_attachment_search_blob`, so identical bodies are stored once and
+failed extractions can be retried with `-retry`. Because the whole message and
+its parts are both kept for download/retry, expect storage close to twice the
+size of large mail archives.
+
+A successfully parsed EML attachment replaces the flattened legacy row for the
+same `file_id`, so an email is not searchable twice.
+
+### Standalone mail archives
+
+    ./attachment-search -eml /archive/customer-a/mail -eml-label customer-a 'database=mantis …'
+    ./attachment-search -eml /archive/customer-a/mail.zip -eml-label customer-a 'database=mantis …'
+
+Only `.eml` files are considered. A source key is
+`eml:<label>:<relative-path>`; re-importing the same tree is a no-op, while a
+changed message replaces its parts. ZIP entries with absolute or `..` paths,
+symlinks, encrypted entries and entries larger than `-eml-max` are rejected.
+Legacy (non-UTF-8) ZIP file names are decoded as ISO-8859-2 or CP852.
+
+Standalone parts are not attached to a bug. The viewer requires the global
+access level configured in the plugin option `standalone_threshold`
+(`ADMINISTRATOR` by default). Bug-linked parts use Mantis' normal
+`view_bug_threshold`, and search results are filtered per row in the page.
+
+## Schema
+
+New tables (created idempotently by the Go indexer, which owns them as the
+writing role):
+
+* `mantis_plugin_attachment_search_blob(hash, size, bytes)`
+* `mantis_plugin_attachment_search_source(source_key, source_kind, bug_id, file_id, raw_hash, title, observed_at)`
+* `mantis_plugin_attachment_search_part(id, source_key, message_hash, bug_id, locator, parent_locator, title, source_date, headers, media, status, blob_hash, body, error, retry_count, updated_at)`
+* `mantis_plugin_attachment_search_chunk(part_id, seq, content, tsvec)`
+
+The legacy table, `mw_tsvec` and all existing result links are unchanged. The
+plugin deliberately does not create the EML tables: keeping them owned by the
+indexer's database role avoids write-permission surprises when the web user and
+the indexer user differ. Until the indexer has run once, the search page simply
+omits EML results.
+
+## Deployment order
+
+Back up the database, deploy the plugin (upgrade it in Mantis so `init()`
+creates the materialized view), then run the indexer. The indexer creates the
+EML tables on its first run. Existing attachments are untouched; EML
+attachments that were already indexed as one flattened file are re-parsed on
+the next run.
+
+## Running
+
+Build with the module's Go version and run from the Mantis installation root
+(so `folder/diskfile` paths resolve):
+
+    go build -o attachment-search .
+    ./attachment-search -tika http://127.0.0.1:9998 'database=mantis host=… user=…'
+
+Useful flags:
+
+* `-eml DIR|ZIP` — also import a mail archive.
+* `-eml-label NAME` — stable namespace for the archive (default: its base name).
+* `-eml-max BYTES` — maximum size of one message (default 256 MiB).
+* `-retry` — re-extract only parts whose status is `retry`.
+* `-eml-only` — import `-eml` mail and skip the Mantis attachment walk.
+* `-no-eml` — keep the old behaviour and do not parse EML attachments found in Mantis.
+
+On a large instance, schedule the indexer (cron/systemd timer) with `flock`, as
+with the previous version:
+
+    flock -n /srv/mantis/search.lock ./attachment-search 'database=mantis …'
+
+## Testing
+
+    go test ./...                 # parser and chunking unit tests
+
+The database test is skipped unless `DATABASE_URL` is set. A throwaway
+PostgreSQL can be created with
+[minipg](https://github.com/progrium/minipg):
+
+    minipg init /tmp/asearch.pgdb
+    minipg run /tmp/asearch.pgdb --stop -- go test -v ./...
+
+It creates a unique schema, indexes a text-only message twice (unchanged and
+changed) and drops the schema afterwards.
+
+## Security
+
+The plugin has no separate authorization layer: it uses the Mantis session and
+Mantis access API. Part text is HTML-escaped in the viewer; raw bytes are served
+with `Content-Disposition: attachment` and `X-Content-Type-Options: nosniff`.
+The search page filters results with `access_has_bug_level()` (or the
+standalone threshold) before rendering snippets. Search snippets themselves are
+generated by PostgreSQL with marker-based highlighting and escaped in PHP.
+
+The database contains original mail bodies and attachments, including personal
+data. Apply the same retention and backup rules as for Mantis itself.

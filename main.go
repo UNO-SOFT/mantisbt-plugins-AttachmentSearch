@@ -7,20 +7,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"log"
-	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
 	"strings"
-	"time"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
-	"github.com/rogpeppe/retry"
-	"golang.org/x/text/encoding"
-	"golang.org/x/text/encoding/htmlindex"
 )
 
 func main() {
@@ -29,10 +22,14 @@ func main() {
 	}
 }
 
-var strategy = retry.Strategy{Delay: time.Second, MaxDelay: 5 * time.Second, MaxDuration: 30 * time.Second, Factor: 1.5}
-
 func Main() error {
 	flagTika := flag.String("tika", "http://localhost:9998", "Tika URL")
+	flagEML := flag.String("eml", "", "import .eml files from a directory or ZIP archive")
+	flagEMLLabel := flag.String("eml-label", "", "stable source label for -eml (default: base name)")
+	flagEMLMax := flag.Int64("eml-max", 256<<20, "maximum size of a single .eml, in bytes")
+	flagRetry := flag.Bool("retry", false, "retry failed text extractions")
+	flagEMLOnly := flag.Bool("eml-only", false, "import only -eml mail, do not walk Mantis attachments")
+	flagNoEML := flag.Bool("no-eml", false, "do not parse EML attachments found in Mantis (legacy behaviour)")
 	flag.Parse()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
@@ -51,28 +48,59 @@ func Main() error {
 		return err
 	}
 	defer iConn.Close(context.Background())
-	for _, qry := range []string{
-		"CREATE TABLE IF NOT EXISTS mantis_plugin_attachment_search_table (file_id INTEGER, seq SMALLINT, meta JSONB, content TEXT, tsvec TSVECTOR)",
-		"CREATE INDEX IF NOT EXISTS mantis_plugin_attachment_search_table_idx_file_id ON mantis_plugin_attachment_search_table(file_id)",
-		"CREATE INDEX IF NOT EXISTS mantis_plugin_attachment_search_table_idx_tsvec ON mantis_plugin_attachment_search_table USING GIN (tsvec)",
-		"GRANT SELECT ON mantis_plugin_attachment_search_table TO mantis,public",
-	} {
-		if _, err := iConn.Exec(ctx, qry); err != nil {
-			return fmt.Errorf("%s: %w", qry, err)
+	if err := ensureSchema(ctx, iConn); err != nil {
+		return err
+	}
+	ix := &indexer{conn: iConn, tikaURL: *flagTika}
+
+	var retryErr error
+	if *flagRetry {
+		if retryErr = ix.retry(ctx); retryErr != nil {
+			log.Printf("WARN retry: %+v", retryErr)
 		}
 	}
+	if *flagEML != "" {
+		if err := ix.importMailPath(ctx, *flagEML, *flagEMLLabel, *flagEMLMax); err != nil {
+			return err
+		}
+	}
+	if *flagEMLOnly {
+		return retryErr
+	}
+	if err := indexAttachments(ctx, qConn, iConn, ix, *flagEMLMax, !*flagNoEML); err != nil {
+		return err
+	}
+	return retryErr
+}
+
+func indexAttachments(ctx context.Context, qConn, iConn *pgx.Conn, ix *indexer, maxSize int64, parseEML bool) error {
+	if parseEML {
+		if err := indexEMLAttachments(ctx, qConn, ix, maxSize); err != nil {
+			return err
+		}
+	}
+
 	const iQry = `INSERT INTO mantis_plugin_attachment_search_table (file_id, seq, meta, content, tsvec) VALUES ($1, $2, $3, $4, to_tsvector('hungarian', $4))`
-	if _, err = iConn.Prepare(ctx, "insQry", iQry); err != nil {
+	if _, err := iConn.Prepare(ctx, "insQry", iQry); err != nil {
 		return fmt.Errorf("%s: %w", iQry, err)
 	}
 
-	const qry = `SELECT id, folder, diskfile, file_type FROM mantis_bug_file_table A TABLESAMPLE SYSTEM(10) 
+	emlFilter := ""
+	if parseEML {
+		// Handled by indexEMLAttachments; do not flatten them into one file.
+		emlFilter = `
+		      COALESCE(lower(A.filename), '') NOT LIKE '%.eml' AND
+		      COALESCE(lower(A.file_type), '') NOT LIKE 'message/rfc822%' AND`
+	}
+	qry := `SELECT id, folder, diskfile, file_type FROM mantis_bug_file_table A TABLESAMPLE SYSTEM(10) 
 		WHERE NOT EXISTS (SELECT 1 FROM mantis_plugin_attachment_search_table X WHERE X.file_id = A.id) AND
+		      NOT EXISTS (SELECT 1 FROM mantis_plugin_attachment_search_source S WHERE S.file_id = A.id) AND` + emlFilter + `
 		      file_type NOT LIKE 'image/%' AND file_type NOT LIKE 'video/%' AND file_type NOT LIKE 'application/x-executable%' AND
 		      file_type NOT IN ('application/x-java-archive')
 	UNION
 	SELECT id, folder, diskfile, file_type FROM mantis_bug_file_table A
-		WHERE file_type NOT LIKE 'image/%' AND file_type NOT LIKE 'video/%' AND file_type NOT LIKE 'application/x-executable%' AND
+		WHERE NOT EXISTS (SELECT 1 FROM mantis_plugin_attachment_search_source S WHERE S.file_id = A.id) AND` + emlFilter + `
+		      file_type NOT LIKE 'image/%' AND file_type NOT LIKE 'video/%' AND file_type NOT LIKE 'application/x-executable%' AND
 		      file_type NOT IN ('application/x-java-archive') AND
 		      A.id > COALESCE((SELECT MAX(file_id) FROM mantis_plugin_attachment_search_table), 0)`
 	rows, err := qConn.Query(ctx, qry)
@@ -96,7 +124,7 @@ func Main() error {
 		if pre, post, found := strings.Cut(typ, "/application/"); found {
 			typ = pre + "/" + post
 		}
-		res, err := tikaFile(ctx, *flagTika, fn, typ)
+		res, err := tikaFile(ctx, ix.tikaURL, fn, typ)
 		if err != nil {
 			log.Printf("tikaFile(%q, %q): %+v", fn, typ, err)
 			continue
@@ -150,103 +178,66 @@ func Main() error {
 	return err
 }
 
-var errRetry = errors.New("retry")
-
-func tikaFile(ctx context.Context, tikaURL, fn, typ string) (tikaResult, error) {
-	var result tikaResult
-
-	var resp *http.Response
-	for iter := strategy.Start(); ; {
-		if err := func() error {
-			fh, err := os.Open(fn)
-			if err != nil {
-				return err
-			}
-			defer fh.Close()
-			if typ == "" {
-				var a [4096]byte
-				if n, _ := fh.Read(a[:]); n != 0 {
-					typ = http.DetectContentType(a[:n])
-				}
-				if _, err = fh.Seek(0, 0); err != nil {
-					return err
-				}
-			}
-			req, err := http.NewRequestWithContext(ctx, "PUT", tikaURL+"/tika/text", fh)
-			if err != nil {
-				return err
-			}
-			req.Header.Set("Content-Type", typ)
-			req.GetBody = func() (io.ReadCloser, error) { return os.Open(fn) }
-			if resp, err = http.DefaultClient.Do(req); err == nil && resp.StatusCode != 503 {
-				return nil
-			}
-			log.Printf("WARN %v: %+v", req, err)
-			return fmt.Errorf("%w: %w", err, errRetry)
-		}(); err == nil {
-			break
-		} else if !errors.Is(err, errRetry) {
-			return result, err
-		} else if !iter.Next(ctx.Done()) {
-			log.Printf("ERROR: %+v", err)
-			return result, err
-		}
-	}
-	if resp.StatusCode >= 400 {
-		if resp.StatusCode == 422 {
-			if result.Meta == nil {
-				result.Meta = make(map[string]json.RawMessage, 1)
-			}
-			var err error
-			result.Meta["error"], err = json.Marshal(resp.Status)
-			return result, err
-		}
-		return result, fmt.Errorf("%s", resp.Status)
-	}
-	defer resp.Body.Close()
-	var M map[string]json.RawMessage
-	if err := json.NewDecoder(resp.Body).Decode(&M); err != nil {
-		return result, err
-	}
-	err := json.Unmarshal(M["X-TIKA:content"], &result.Content)
-	delete(M, "X-TIKA:content")
-	result.Meta = M
+// indexEMLAttachments parses .eml attachments of existing issues into MIME
+// parts before the legacy walk. Files already present in the source table are
+// skipped; a re-run only handles new or previously failed mail.
+func indexEMLAttachments(ctx context.Context, qConn *pgx.Conn, ix *indexer, maxSize int64) error {
+	const qry = `SELECT A.id, A.bug_id, COALESCE(A.folder, ''), COALESCE(A.diskfile, ''),
+			COALESCE(A.filename, ''), COALESCE(A.file_type, '')
+		FROM mantis_bug_file_table A
+		WHERE (lower(COALESCE(A.filename, '')) LIKE '%.eml'
+		       OR lower(COALESCE(A.file_type, '')) LIKE 'message/rfc822%'
+		       OR lower(COALESCE(A.file_type, '')) LIKE 'application/eml%')
+		  AND NOT EXISTS (SELECT 1 FROM mantis_plugin_attachment_search_source S WHERE S.file_id = A.id)
+		ORDER BY A.id`
+	rows, err := qConn.Query(ctx, qry)
 	if err != nil {
-		return result, err
+		return fmt.Errorf("%s: %w", qry, err)
 	}
-	if b := M["X-TIKA:detectedEncoding"]; len(b) != 0 {
-		var encName string
-		if json.Unmarshal(b, &encName) == nil && encName != "" {
-			if enc, err := htmlindex.Get(encName); err != nil {
-				log.Printf("get encoding %q: %+v", encName, err)
-			} else {
-				if result.Content, err = enc.NewDecoder().String(result.Content); err != nil {
-					log.Printf("decode from %q: %+v", encName, err)
-				}
-			}
+	type attachment struct {
+		fileID, bugID                        int
+		folder, diskfile, filename, fileType string
+	}
+	var list []attachment
+	for rows.Next() {
+		var a attachment
+		if err = rows.Scan(&a.fileID, &a.bugID, &a.folder, &a.diskfile, &a.filename, &a.fileType); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan %s: %w", qry, err)
+		}
+		list = append(list, a)
+	}
+	err = rows.Err()
+	rows.Close()
+	if err != nil {
+		return err
+	}
+	// Do not hold a database snapshot open while Tika extracts long messages.
+	for _, a := range list {
+		fn := a.diskfile
+		if a.folder != "" && strings.IndexByte(fn, '/') < 0 {
+			fn = filepath.Join(a.folder, fn)
+		}
+		raw, err := readMailFile(fn, maxSize)
+		if err != nil {
+			log.Printf("WARN EML attachment %d: %+v", a.fileID, err)
+			continue
+		}
+		title := a.filename
+		if title == "" {
+			title = filepath.Base(fn)
+		}
+		if err := ix.indexMail(ctx, mailSource{
+			key:    fmt.Sprintf("mantis_file:%d", a.fileID),
+			kind:   "mantis",
+			title:  title,
+			media:  a.fileType,
+			bugID:  &a.bugID,
+			fileID: &a.fileID,
+			raw:    raw,
+		}); err != nil {
+			log.Printf("WARN index EML attachment %d: %+v", a.fileID, err)
 		}
 	}
-	if !utf8.Valid([]byte(result.Content)) {
-		result.Content, err = encoding.Replacement.NewEncoder().String(result.Content)
-	}
-	return result, err
-}
-
-type tikaResult struct {
-	Content string `json:"X-TIKA:content"`
-	Meta    map[string]json.RawMessage
-}
-
-func splitAt(dest []string, text string, length int) []string {
-	s := text
-	for len(s) > length {
-		if i := strings.LastIndexAny(s[:length], "\n\t\r "); i > 0 {
-			dest = append(dest, s[:i+1])
-			s = s[i+1:]
-		} else {
-			dest = append(dest, s[:length])
-			s = s[length:]
-		}
-	}
-	return append(dest, s)
+	return nil
 }

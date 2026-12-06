@@ -29,14 +29,15 @@ layout_page_begin( __FILE__ );
 
 $f_query = gpc_get_string( 'query', '' );
 $f_limit = gpc_get_int( 'limit', 10 );
+$f_limit = max( 3, min( 100, $f_limit ) );
 ?>
 <div>
 <form id="query" method="post" action="<?php echo plugin_page( 'attachment_search' ); ?>">
 	<div>
 	<label for="query"><a href="https://www.postgresql.org/docs/12/textsearch-controls.html#TEXTSEARCH-PARSING-QUERIES">websearch_to_tsquery</a></label>
-	<input type="textarea" id="query" name="query" width="80" height="3" value="<?php echo "$f_query"; ?>" />
+	<input type="text" id="query" name="query" size="80" value="<?php echo htmlspecialchars( $f_query, ENT_QUOTES, 'UTF-8' ); ?>" />
 	<label for="limit">limit</label>
-	<input id="limit" name="limit" type="number" max="100" min="3" step="1" value="<?php echo "$f_limit"; ?>" />
+	<input id="limit" name="limit" type="number" max="100" min="3" step="1" value="<?php echo (int)$f_limit; ?>" />
 	</div>
 	<div>
 	<input type="submit" value="<?php echo plugin_lang_get( 'search' ); ?>" />
@@ -45,29 +46,49 @@ $f_limit = gpc_get_int( 'limit', 10 );
 </div>
 <?php
 if( $f_query ) {
-	// echo "<pre>f_query=$f_query</pre>\n";
 	$t_rows = $P->do_query( $f_query, $f_limit );
-	// echo "<pre>" . var_export( $t_rows, TRUE ) . "</pre\n";
-	if( !$t_rows ) {
-		echo "<pre>$t_rows</pre\n";
+	if( !is_array( $t_rows ) || count( $t_rows ) === 0 ) {
+		echo '<p>Nincs találat.</p>';
 	} else {
-		/*
-SELECT A.*, ts_headline('hungarian', A.document, query) AS headline
-  FROM (
-SELECT A.bug_id AS bug_id, A.typ, A.id, ts_rank_cd(A.tsvec, query, 16) AS rank, 
-       B.summary AS document
-		*/
 		echo "<table><thead><tr><th>ID</th><th>Tipus</th><th>Talalat</th></tr></thead>\n<tbody>";
 		foreach( $t_rows as $t_row ) {
-			$t_frag = '';
-			switch( $t_row['typ'] ) {
-				case 'F': $t_frag = '#f' . $t_row['id']; break;
-				case 'N': $t_frag = '#c' . $t_row['id']; break;
+			$t_typ = (string)$t_row['typ'];
+			$t_bug_id = (int)$t_row['bug_id'];
+			$t_id = (int)$t_row['id'];
+
+			# Do not leak snippets or links across project boundaries. Parts
+			# imported without a bug are visible only to the configured level.
+			if( $t_bug_id > 0 ) {
+				if( !bug_exists( $t_bug_id ) || !access_has_bug_level( config_get( 'view_bug_threshold' ), $t_bug_id ) ) {
+					continue;
+				}
+			} elseif( !access_has_global_level( (int)plugin_config_get( 'standalone_threshold', ADMINISTRATOR ) ) ) {
+				continue;
 			}
-			echo "<tr><td><a target=\"_blank\" href=\"view.php?id=" . $t_row['bug_id'] . $t_frag . "\">" . $t_row['bug_id']  . "</td><td>" . $t_row['typ'] . "</td><td><p>" . $t_row['headline'] . "</p></td></tr>\n";
+
+			$t_headline = str_replace(
+				array( '[[[HL]]]', '[[[/HL]]]' ),
+				array( '<b>', '</b>' ),
+				htmlspecialchars( (string)$t_row['headline'], ENT_QUOTES, 'UTF-8' )
+			);
+			if( $t_typ === 'P' ) {
+				$t_url = plugin_page( 'part' ) . '&id=' . $t_id;
+				$t_label = 'P#' . $t_id;
+			} else {
+				$t_frag = '';
+				switch( $t_typ ) {
+					case 'F': $t_frag = '#f' . $t_id; break;
+					case 'N': $t_frag = '#c' . $t_id; break;
+				}
+				$t_url = 'view.php?id=' . $t_bug_id . $t_frag;
+				$t_label = (string)$t_bug_id;
+			}
+			echo '<tr><td><a target="_blank" href="' . htmlspecialchars( $t_url, ENT_QUOTES, 'UTF-8' ) . '">'
+				. htmlspecialchars( $t_label, ENT_QUOTES, 'UTF-8' )
+				. '</a></td><td>' . htmlspecialchars( $t_typ, ENT_QUOTES, 'UTF-8' )
+				. '</td><td><p>' . $t_headline . '</p></td></tr>' . "\n";
 		}
 		echo "</tbody></table>\n";
 	}
 }
 layout_page_end();
-
