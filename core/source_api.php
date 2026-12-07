@@ -22,7 +22,12 @@ function as_can_read_bug( $p_id ) {
 		access_has_bug_level( config_get( 'view_bug_threshold', null, null, bug_get_field( $p_id, 'project_id' ) ), $p_id );
 }
 
-function as_can_read_result( $p_kind, $p_bug_id, $p_id, $p_part = null ) {
+function as_can_search( $p_project ) {
+	return access_has_project_level( UPDATER, $p_project ) ||
+		access_has_global_level( (int)plugin_config_get( 'standalone_threshold', ADMINISTRATOR ) );
+}
+
+function as_can_read_result( $p_kind, $p_bug_id, $p_id, $p_part = null, $p_file = null ) {
 	if( $p_kind === 'P' ) {
 		if( !$p_part ) {
 			return false;
@@ -52,11 +57,14 @@ function as_can_read_result( $p_kind, $p_bug_id, $p_id, $p_part = null ) {
 	if( $p_kind !== 'F' ) {
 		return false;
 	}
-	db_param_push();
-	$t_result = db_query( 'SELECT user_id, bugnote_id FROM {bug_file} WHERE id=' . db_param() .
-		' AND bug_id=' . db_param(), array( $p_id, $p_bug_id ) );
-	$t_file = db_fetch_array( $t_result );
-	if( !$t_file || !file_can_download_bug_attachments( $p_bug_id, $t_file['user_id'] ) ) {
+	$t_file = $p_file;
+	if( $t_file === null ) {
+		db_param_push();
+		$t_result = db_query( 'SELECT user_id, bugnote_id FROM {bug_file} WHERE id=' . db_param() .
+			' AND bug_id=' . db_param(), array( $p_id, $p_bug_id ) );
+		$t_file = db_fetch_array( $t_result );
+	}
+	if( !isset( $t_file['user_id'] ) || !file_can_download_bug_attachments( $p_bug_id, $t_file['user_id'] ) ) {
 		return false;
 	}
 	$t_note = (int)$t_file['bugnote_id'];

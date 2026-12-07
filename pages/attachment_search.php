@@ -16,7 +16,9 @@ $P = plugin_get( );
 require_once( MANTIS_CORE . '/bug_api.php' );
 
 auth_ensure_user_authenticated();
-if( !access_has_project_level( UPDATER ) && !access_has_global_level( (int)plugin_config_get( 'standalone_threshold', ADMINISTRATOR ) ) ) {
+$t_project = gpc_get_int( 'project', helper_get_current_project() );
+$f_topic = gpc_get_int( 'topic', 0 );
+if( $t_project < 0 || ( $t_project && !project_exists( $t_project ) ) || !as_can_search( $t_project ) ) {
 	access_denied();
 }
 
@@ -41,17 +43,12 @@ if( $f_seed ) {
 		$f_query = implode( ' OR ', array_slice( $t_words, 0, 15 ) );
 	}
 }
-$t_project = gpc_get_int( 'project', helper_get_current_project() );
-if( $t_project && !access_has_project_level( UPDATER, $t_project ) ) {
-	access_denied();
-}
 $t_dismissed = array();
-if( $t_project && db_table_exists( 'mantis_plugin_attachment_search_rule' ) ) {
+if( $t_project && access_has_project_level( UPDATER, $t_project ) && db_table_exists( 'mantis_plugin_attachment_search_rule' ) ) {
 	require_once( dirname( __DIR__ ) . '/core/knowledge_api.php' );
 	echo '<p><a href="' . string_attribute( plugin_page( 'rules' ) . '&project=' . $t_project ) .
 		'">Üzleti szabályok</a> · <a href="' . string_attribute( plugin_page( 'topics' ) . '&project=' . $t_project ) .
 		'">Mentett témák</a></p>';
-	$f_topic = gpc_get_int( 'topic', 0 );
 	if( $f_topic ) {
 		$t_topic = as_knowledge_one(
 			'SELECT query FROM mantis_plugin_attachment_search_topic WHERE id=? AND project_id=?', array( $f_topic, $t_project )
@@ -59,7 +56,7 @@ if( $t_project && db_table_exists( 'mantis_plugin_attachment_search_rule' ) ) {
 		if( !$t_topic ) {
 			access_denied();
 		}
-		$f_query = $t_topic['query'];
+		$f_query = gpc_get_string( 'query', $t_topic['query'] );
 		$t_refs = as_knowledge_query(
 			"SELECT kind,object_id FROM mantis_plugin_attachment_search_topic_ref WHERE topic_id=? AND decision='dismiss'", array( $f_topic )
 		);
@@ -67,12 +64,16 @@ if( $t_project && db_table_exists( 'mantis_plugin_attachment_search_rule' ) ) {
 			$t_dismissed[$t_ref['kind'] . ':' . $t_ref['object_id']] = true;
 		}
 	}
+} elseif( $f_topic ) {
+	access_denied();
 }
 $f_limit = gpc_get_int( 'limit', 10 );
 $f_limit = max( 3, min( 100, $f_limit ) );
 ?>
 <div>
 <form id="query" method="post" action="<?php echo plugin_page( 'attachment_search' ); ?>">
+	<input type="hidden" name="project" value="<?php echo $t_project; ?>" />
+	<input type="hidden" name="topic" value="<?php echo $f_topic; ?>" />
 	<input type="hidden" name="seed" value="<?php echo $f_seed; ?>" />
 	<div>
 	<label for="query"><a href="https://www.postgresql.org/docs/12/textsearch-controls.html#TEXTSEARCH-PARSING-QUERIES">websearch_to_tsquery</a></label>
@@ -87,7 +88,7 @@ $f_limit = max( 3, min( 100, $f_limit ) );
 </div>
 <?php
 if( $f_query ) {
-	$t_rows = $P->do_query( $f_query, $f_limit, $f_seed, $t_dismissed, empty( $f_topic ) ? 0 : $t_project );
+	$t_rows = $P->do_query( $f_query, $f_limit, $f_seed, $t_dismissed, $t_project );
 	if( !is_array( $t_rows ) || count( $t_rows ) === 0 ) {
 		echo '<p>Nincs találat.</p>';
 	} else {

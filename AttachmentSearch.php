@@ -65,8 +65,9 @@ class AttachmentSearchPlugin extends MantisPlugin {
 	}
 
 	function similar_issues( $p_event, $p_bug_id ) {
-		if( as_can_read_bug( $p_bug_id ) ) {
-			$t_url = plugin_page( 'attachment_search' ) . '&seed=' . (int)$p_bug_id;
+		if( as_can_read_bug( $p_bug_id ) && as_can_search( bug_get_field( $p_bug_id, 'project_id' ) ) ) {
+			$t_url = plugin_page( 'attachment_search' ) . '&seed=' . (int)$p_bug_id .
+				'&project=' . (int)bug_get_field( $p_bug_id, 'project_id' );
 			echo '<p><a href="' . string_attribute( $t_url ) . '">Hasonló ügyek</a></p>';
 		}
 	}
@@ -108,22 +109,11 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS mw_tsvec AS
 				db_error( $t_qry );
 			}
 		}
-		# The legacy attachment table is created by the Go indexer.
-		if( db_table_exists( 'mantis_plugin_attachment_search_table' ) ) {
-			$t_qry = "REVOKE SELECT ON mantis_plugin_attachment_search_table FROM PUBLIC";
-			if( !db_query( $t_qry ) ) {
-				db_error( $t_qry );
-			}
-		}
-		$t_qry = "REVOKE SELECT ON mw_tsvec FROM PUBLIC";
-		if( !db_query( $t_qry ) ) {
-			db_error( $t_qry );
-		}
+		# ACLs for an existing installation belong to its database operator.
 		plugin_config_set( 'schema_version', 3, NO_USER, ALL_PROJECTS );
   	}
 
 	function do_query( $p_query, $p_limit = 10, $p_exclude_bug = 0, $p_dismissed = array(), $p_project = 0 ) {
-		
 		$p_limit = (int)($p_limit);
 		if( !$p_limit || $p_limit < 1 ) {
 			$p_limit = 10;
@@ -139,7 +129,7 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS mw_tsvec AS
 			$t_legacy = "
 UNION ALL
 SELECT B.bug_id, 'F' AS typ, A.file_id AS id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank, 
-       A.content AS document
+       A.content AS document, NULL::text AS source_key, NULL::text AS source_kind, B.id AS file_id
   FROM mantis_plugin_attachment_search_table A 
        INNER JOIN mantis_bug_file_table B ON B.id = A.file_id, query
   WHERE A.tsvec @@ query";
@@ -149,7 +139,7 @@ SELECT B.bug_id, 'F' AS typ, A.file_id AS id, ROUND(ts_rank_cd(A.tsvec, query, 1
 			$t_parts = "
 UNION ALL
 SELECT P.bug_id, 'P' AS typ, P.id AS id, ROUND(ts_rank_cd(C.tsvec, query, 16)*100) AS rank, 
-       C.content AS document
+       C.content AS document, P.source_key, S.source_kind, S.file_id
   FROM mantis_plugin_attachment_search_chunk C
        INNER JOIN mantis_plugin_attachment_search_part P ON P.id = C.part_id
        INNER JOIN mantis_plugin_attachment_search_source S ON S.source_key = P.source_key AND S.raw_hash = P.message_hash, query
@@ -157,38 +147,49 @@ SELECT P.bug_id, 'P' AS typ, P.id AS id, ROUND(ts_rank_cd(C.tsvec, query, 16)*10
 		}
 		db_param_push();
 		$t_qry = "
-WITH query AS (SELECT websearch_to_tsquery('hungarian', " . db_param() . ") AS query)
-SELECT A.*, " . $t_headline . " AS headline
-  FROM (
+WITH query AS (SELECT websearch_to_tsquery('hungarian', " . db_param() . ") AS query),
+matches AS (
 SELECT A.bug_id AS bug_id, A.typ, A.id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank, 
-       B.summary AS document
+       B.summary AS document, NULL::text AS source_key, NULL::text AS source_kind, NULL::integer AS file_id
   FROM mw_tsvec A INNER JOIN mantis_bug_table B ON B.id = A.id, query
   WHERE A.tsvec @@ query AND A.typ = 'Bs'
 UNION ALL
 SELECT A.bug_id, A.typ, A.id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank, 
-       B.description AS document
+       B.description AS document, NULL::text AS source_key, NULL::text AS source_kind, NULL::integer AS file_id
   FROM mw_tsvec A INNER JOIN mantis_bug_text_table B ON B.id = A.id, query
   WHERE A.tsvec @@ query AND A.typ = 'Td'
 UNION ALL
 SELECT A.bug_id, A.typ, A.id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank, 
-       B.additional_information AS document
+       B.additional_information AS document, NULL::text AS source_key, NULL::text AS source_kind, NULL::integer AS file_id
   FROM mw_tsvec A INNER JOIN mantis_bug_text_table B ON B.id = A.id, query
   WHERE A.tsvec @@ query AND A.typ = 'Ta'
 UNION ALL
 SELECT A.bug_id, A.typ, A.id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank, 
-       B.steps_to_reproduce AS document
+       B.steps_to_reproduce AS document, NULL::text AS source_key, NULL::text AS source_kind, NULL::integer AS file_id
   FROM mw_tsvec A INNER JOIN mantis_bug_text_table B ON B.id = A.id, query
   WHERE A.tsvec @@ query AND A.typ = 'Ts'
 UNION ALL
 SELECT A.bug_id, A.typ, N.id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank,
-       B.note AS document
+       B.note AS document, NULL::text AS source_key, NULL::text AS source_kind, NULL::integer AS file_id
   FROM mw_tsvec A INNER JOIN mantis_bugnote_text_table B ON B.id = A.id
        INNER JOIN mantis_bugnote_table N ON N.bugnote_text_id = B.id AND N.bug_id = A.bug_id, query
   WHERE A.tsvec @@ query AND A.typ = 'N'" . $t_legacy . $t_parts . "
-) A, query
-ORDER BY rank DESC, bug_id DESC, typ, id";
+),
+candidates AS MATERIALIZED (
+  SELECT M.* FROM matches M LEFT JOIN {bug} B ON B.id = M.bug_id
+  WHERE (" . db_param() . "::integer = 0 OR B.project_id = " . db_param() . " OR M.bug_id IS NULL)
+    AND (" . db_param() . "::integer = 0 OR M.bug_id IS DISTINCT FROM " . db_param() . "::integer)
+  ORDER BY M.rank DESC, M.bug_id DESC, M.typ, M.id
+  LIMIT 1000
+)
+SELECT A.bug_id, A.typ, A.id, A.source_key, A.source_kind, A.file_id,
+       F.user_id, F.bugnote_id, " . $t_headline . " AS headline
+  FROM candidates A
+  LEFT JOIN {bug_file} F ON F.id = A.file_id AND F.bug_id = A.bug_id
+  CROSS JOIN query
+ORDER BY A.rank DESC, A.bug_id DESC, A.typ, A.id";
 
-		$t_result = db_query( $t_qry, array( $p_query ) );
+		$t_result = db_query( $t_qry, array( $p_query, $p_project, $p_project, $p_exclude_bug, $p_exclude_bug ) );
 		if( !$t_result ) {
 			return db_error( $t_qry );
 		}
@@ -204,19 +205,16 @@ ORDER BY rank DESC, bug_id DESC, typ, id";
 			$t_id = (int)$t_row['id'];
 			$t_bug_id = (int)$t_row['bug_id'];
 			$t_key = $t_kind . ':' . $t_id;
-			$t_part = $t_kind === 'P' ? as_get_part( $t_id ) : null;
-			$t_group = $t_bug_id ? 'bug:' . $t_bug_id : 'mail:' . ( $t_part['source_key'] ?? '' );
-			if( ( $p_exclude_bug && $p_exclude_bug === $t_bug_id ) ||
-				isset( $p_dismissed[$t_key] ) || isset( $t_seen[$t_key] ) ||
+			$t_group = $t_bug_id ? 'bug:' . $t_bug_id : 'mail:' . $t_row['source_key'];
+			if( isset( $p_dismissed[$t_key] ) || isset( $t_seen[$t_key] ) ||
 				( !isset( $t_groups[$t_group] ) && count( $t_groups ) >= $p_limit ) ||
-				( $t_groups[$t_group] ?? 0 ) >= 3 ||
-				!as_can_read_result( $t_kind, $t_bug_id, $t_id, $t_part ) ) {
-				continue;
-			}
-			if( $p_project && $t_bug_id && (int)bug_get_field( $t_bug_id, 'project_id' ) !== $p_project ) {
+				( $t_groups[$t_group] ?? 0 ) >= 3 ) {
 				continue;
 			}
 			$t_seen[$t_key] = true;
+			if( !as_can_read_result( $t_kind, $t_bug_id, $t_id, $t_kind === 'P' ? $t_row : null, $t_row ) ) {
+				continue;
+			}
 			$t_groups[$t_group] = ( $t_groups[$t_group] ?? 0 ) + 1;
 			$t_row['group'] = $t_group;
 			$t_rows[$t_group][] = $t_row;

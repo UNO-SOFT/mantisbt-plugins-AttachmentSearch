@@ -30,6 +30,8 @@ func Main() error {
 	flagRetry := flag.Bool("retry", false, "retry failed text extractions")
 	flagEMLOnly := flag.Bool("eml-only", false, "import only -eml mail, do not walk Mantis attachments")
 	flagNoEML := flag.Bool("no-eml", false, "do not parse EML attachments found in Mantis (legacy behaviour)")
+	flagRefresh := flag.Bool("refresh", false, "refresh mw_tsvec after indexing (requires permission to refresh the view)")
+	flagWebRole := flag.String("web-role", "", "grant indexed-table SELECT to this PostgreSQL role and revoke PUBLIC SELECT")
 	flag.Parse()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
@@ -45,11 +47,16 @@ func Main() error {
 
 	iConn, err := pgx.Connect(ctx, connString)
 	if err != nil {
-		return err
+		return errors.New("connect PostgreSQL writer: check the connection settings")
 	}
 	defer iConn.Close(context.Background())
 	if err := ensureSchema(ctx, iConn); err != nil {
 		return err
+	}
+	if *flagWebRole != "" {
+		if err := grantWebRead(ctx, iConn, *flagWebRole); err != nil {
+			return err
+		}
 	}
 	ix := &indexer{conn: iConn, tikaURL: *flagTika}
 
@@ -70,10 +77,8 @@ func Main() error {
 	if err := indexAttachments(ctx, qConn, iConn, ix, *flagEMLMax, !*flagNoEML); err != nil {
 		return err
 	}
-	if _, err := iConn.Exec(ctx, `DO $$ BEGIN
-		IF to_regclass('mw_tsvec') IS NOT NULL THEN REFRESH MATERIALIZED VIEW CONCURRENTLY mw_tsvec; END IF;
-	END $$`); err != nil {
-		return errors.Join(retryErr, fmt.Errorf("refresh issue search: %w", err))
+	if *flagRefresh {
+		retryErr = errors.Join(retryErr, refreshIssueSearch(ctx, iConn))
 	}
 	return retryErr
 }
@@ -98,12 +103,17 @@ func indexAttachments(ctx context.Context, qConn, iConn *pgx.Conn, ix *indexer, 
 		      COALESCE(lower(A.file_type), '') NOT LIKE 'message/rfc822%' AND
 		      COALESCE(lower(A.file_type), '') NOT LIKE 'application/eml%' AND`
 	}
-	qry := `SELECT id, folder, diskfile, file_type FROM mantis_bug_file_table A
+	qry := `SELECT id, folder, diskfile, file_type FROM mantis_bug_file_table A TABLESAMPLE SYSTEM(10)
 		WHERE NOT EXISTS (SELECT 1 FROM mantis_plugin_attachment_search_table X WHERE X.file_id = A.id) AND
 		      NOT EXISTS (SELECT 1 FROM mantis_plugin_attachment_search_source S WHERE S.file_id = A.id) AND` + emlFilter + `
 		      file_type NOT LIKE 'image/%' AND file_type NOT LIKE 'video/%' AND file_type NOT LIKE 'application/x-executable%' AND
 		      file_type NOT IN ('application/x-java-archive')
-		ORDER BY A.id`
+	UNION
+	SELECT id, folder, diskfile, file_type FROM mantis_bug_file_table A
+		WHERE NOT EXISTS (SELECT 1 FROM mantis_plugin_attachment_search_source S WHERE S.file_id = A.id) AND` + emlFilter + `
+		      file_type NOT LIKE 'image/%' AND file_type NOT LIKE 'video/%' AND file_type NOT LIKE 'application/x-executable%' AND
+		      file_type NOT IN ('application/x-java-archive') AND
+		      A.id > COALESCE((SELECT MAX(file_id) FROM mantis_plugin_attachment_search_table), 0)`
 	rows, err := qConn.Query(ctx, qry)
 	if err != nil {
 		return fmt.Errorf("%s: %w", qry, err)
@@ -241,6 +251,26 @@ func indexEMLAttachments(ctx context.Context, qConn *pgx.Conn, ix *indexer, maxS
 		}); err != nil {
 			log.Printf("WARN index EML attachment %d: %+v", a.fileID, err)
 		}
+	}
+	return nil
+}
+
+func refreshIssueSearch(ctx context.Context, conn *pgx.Conn) error {
+	// PostgreSQL 12 requires ownership. Leave the optional refresh to the
+	// view's owner when the indexer is run with a separate database role.
+	if _, err := conn.Exec(ctx, `DO $$
+	DECLARE populated boolean;
+	BEGIN
+		SELECT relispopulated INTO populated FROM pg_class WHERE oid=to_regclass('mw_tsvec') AND relkind='m';
+		IF populated IS NULL THEN
+			RAISE EXCEPTION 'mw_tsvec is missing; initialize the Mantis plugin first';
+		ELSIF populated THEN
+			REFRESH MATERIALIZED VIEW CONCURRENTLY mw_tsvec;
+		ELSE
+			REFRESH MATERIALIZED VIEW mw_tsvec;
+		END IF;
+	END $$`); err != nil {
+		return fmt.Errorf("refresh mw_tsvec: %w", err)
 	}
 	return nil
 }

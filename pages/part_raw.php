@@ -32,7 +32,7 @@ $t_name = basename( (string)$t_row['title'] );
 if( $t_name === '' || $t_name === '.' || $t_name === '..' ) {
 	$t_name = 'part';
 }
-$t_name = str_replace( array( '"', "\r", "\n" ), '_', $t_name );
+$t_name = preg_replace( '/[[:cntrl:]]/', '_', str_replace( array( '"', '\\', ';' ), '_', $t_name ) );
 $t_source = gpc_get_bool( 'source', false );
 db_param_push();
 $t_result = db_query( "SELECT encode(bytes, 'base64') AS data FROM mantis_plugin_attachment_search_blob
@@ -46,8 +46,12 @@ if( $t_source ) {
 	$t_name = 'original.eml';
 }
 
-header( 'Content-Type: application/octet-stream' );
-header( 'Content-Disposition: attachment; filename="' . $t_name . '"' );
+$t_media = $t_source ? 'message/rfc822' : strtolower( trim( explode( ';', $t_row['media'], 2 )[0] ) );
+if( !preg_match( '~^(?:application|audio|image|message|text|video)/[a-z0-9][a-z0-9.+_-]*$~D', $t_media ) ) {
+	$t_media = 'application/octet-stream';
+}
+header( 'Content-Type: ' . $t_media );
+header( "Content-Disposition: attachment; filename=\"part\"; filename*=UTF-8''" . rawurlencode( $t_name ) );
 header( 'X-Content-Type-Options: nosniff' );
 header( 'Content-Length: ' . strlen( $t_bytes ) );
 echo $t_bytes;

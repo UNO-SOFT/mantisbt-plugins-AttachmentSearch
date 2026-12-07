@@ -25,7 +25,7 @@ CREATE TABLE IF NOT EXISTS mantis_plugin_attachment_search_citation (
     bug_id INTEGER NOT NULL,
     object_id BIGINT NOT NULL,
     quote TEXT NOT NULL,
-    captured_body TEXT NOT NULL,
+    captured_body TEXT NOT NULL, -- Kept for compatibility. New rows store only the approved quotation.
     visibility JSONB NOT NULL,
     PRIMARY KEY (rule_id, position)
 );

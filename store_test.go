@@ -21,17 +21,13 @@ func TestIndexMailPostgres(t *testing.T) {
 	if dsn == "" {
 		t.Skip("set DATABASE_URL (for example with `minipg run <db.pgdb> -- go test ./...`)")
 	}
-	ctx := context.Background()
+	ctx := t.Context()
 	conn, err := pgx.Connect(ctx, dsn)
 	if err != nil {
 		t.Fatalf("connect: %+v", err)
 	}
 	defer conn.Close(ctx)
 
-	if _, err := conn.Exec(ctx,
-		`DO $$ BEGIN CREATE ROLE mantis NOLOGIN; EXCEPTION WHEN duplicate_object THEN NULL; END $$`); err != nil {
-		t.Skipf("cannot create the mantis role used by the grants: %+v", err)
-	}
 	schema := fmt.Sprintf("asearch_test_%d", time.Now().UnixNano())
 	if _, err := conn.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
 		t.Fatalf("create schema: %+v", err)
@@ -82,10 +78,31 @@ func TestIndexMailPostgres(t *testing.T) {
 	}
 	assertCounts(3, 1)
 
+	original := src.raw
 	// Changed bytes retain the old parts and replace the searched text.
 	src.raw = []byte(strings.Replace(string(src.raw), "Keresesi szoveg.", "Modositott szoveg.", 1))
 	if err := ix.indexMail(ctx, src); err != nil {
 		t.Fatalf("changed indexMail: %+v", err)
 	}
 	assertCounts(6, 0)
+
+	originalHash := hashBytes(original)
+	if _, err := conn.Exec(ctx, `UPDATE mantis_plugin_attachment_search_part SET status='retry'
+		WHERE message_hash=$1 AND locator='mime.1/part=2'`, originalHash); err != nil {
+		t.Fatal(err)
+	}
+	if err := ix.retry(ctx); err != nil {
+		t.Fatalf("superseded retry parts must not be sent to Tika: %v", err)
+	}
+
+	if _, err := conn.Exec(ctx, `DELETE FROM mantis_plugin_attachment_search_chunk c
+		USING mantis_plugin_attachment_search_part p
+		WHERE p.id=c.part_id AND p.message_hash=$1 AND p.locator='mime.1/part=1'`, originalHash); err != nil {
+		t.Fatal(err)
+	}
+	src.raw = original
+	if err := ix.indexMail(ctx, src); err != nil {
+		t.Fatalf("re-index retained version: %v", err)
+	}
+	assertCounts(6, 1)
 }

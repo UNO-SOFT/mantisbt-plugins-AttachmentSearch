@@ -140,6 +140,7 @@ func (ix *indexer) indexMail(ctx context.Context, src mailSource) error {
 			headers = string(hb)
 		}
 		var partID int64
+		body := p.body
 		if err = tx.QueryRow(ctx,
 			`INSERT INTO mantis_plugin_attachment_search_part
 				(source_key, message_hash, bug_id, locator, parent_locator, title,
@@ -148,11 +149,17 @@ func (ix *indexer) indexMail(ctx context.Context, src mailSource) error {
 			 ON CONFLICT (source_key, message_hash, locator) DO NOTHING RETURNING id`,
 			src.key, sourceHash, src.bugID, p.loc, p.parent, p.title,
 			p.date, headers, p.media, p.status, blobHash, p.body, p.err).Scan(&partID); errors.Is(err, pgx.ErrNoRows) {
-			continue
+			// A message can return to an already retained version. Reuse its
+			// part ID and stored extract, including any successful retries.
+			if err = tx.QueryRow(ctx, `SELECT id,body FROM mantis_plugin_attachment_search_part
+				WHERE source_key=$1 AND message_hash=$2 AND locator=$3`, src.key, sourceHash, p.loc).
+				Scan(&partID, &body); err != nil {
+				return fmt.Errorf("load retained part %s of %q: %w", p.loc, src.key, err)
+			}
 		} else if err != nil {
 			return fmt.Errorf("insert part %s of %q: %w", p.loc, src.key, err)
 		}
-		if err := writeChunks(ctx, tx, partID, p.body); err != nil {
+		if err := writeChunks(ctx, tx, partID, body); err != nil {
 			return err
 		}
 	}
@@ -178,7 +185,8 @@ func writeChunks(ctx context.Context, tx pgx.Tx, partID int64, body string) erro
 		}
 		if _, err := tx.Exec(ctx,
 			`INSERT INTO mantis_plugin_attachment_search_chunk (part_id, seq, content, tsvec)
-			 VALUES ($1, $2, $3, to_tsvector('hungarian', $3))`,
+			 VALUES ($1, $2, $3, to_tsvector('hungarian', $3))
+			 ON CONFLICT (part_id,seq) DO NOTHING`,
 			partID, i, sanitizeUTF8(chunk)); err != nil {
 			return fmt.Errorf("insert chunk %d of part %d: %w", i, partID, err)
 		}
@@ -193,6 +201,8 @@ func (ix *indexer) retry(ctx context.Context) error {
 	rows, err := ix.conn.Query(ctx,
 		`SELECT P.id, P.media
 		   FROM mantis_plugin_attachment_search_part P
+		   JOIN mantis_plugin_attachment_search_source S
+		     ON S.source_key=P.source_key AND S.raw_hash=P.message_hash
 		  WHERE P.status = 'retry'
 		  ORDER BY P.id`)
 	if err != nil {

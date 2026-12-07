@@ -28,6 +28,5 @@ layout_page_begin( __FILE__ );
 <h3>Jóváhagyott forrás</h3>
 <p><a href="<?php echo string_attribute( $t_url ); ?>">Forrás megnyitása</a></p>
 <blockquote><?php echo string_html_specialchars( $t_citation['quote'] ); ?></blockquote>
-<pre style="white-space: pre-wrap;"><?php echo string_html_specialchars( $t_citation['captured_body'] ); ?></pre>
 <?php
 layout_page_end();

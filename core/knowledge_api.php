@@ -37,7 +37,7 @@ function as_project_source( $p_ref, $p_project ) {
 }
 
 function as_citations( $p_rule, $p_project ) {
-	$t_result = as_knowledge_query( 'SELECT * FROM mantis_plugin_attachment_search_citation WHERE rule_id=? ORDER BY position', array( $p_rule ) );
+	$t_result = as_knowledge_query( 'SELECT position,kind,bug_id,object_id,quote,visibility FROM mantis_plugin_attachment_search_citation WHERE rule_id=? ORDER BY position', array( $p_rule ) );
 	$t_refs = array();
 	while( $t_ref = db_fetch_array( $t_result ) ) {
 		if( !as_project_source( $t_ref, $p_project ) ) {
@@ -98,7 +98,6 @@ function as_approve( $p_project, $p_input ) {
 		if( !is_string( $t_quote ) || trim( $t_quote ) === '' || strpos( $t_body, $t_quote ) === false ) {
 			throw new InvalidArgumentException( 'Az idézetnek pontosan szerepelnie kell a forrásban.' );
 		}
-		$t_ref['body'] = $t_body;
 		$t_ref['quote'] = $t_quote;
 		$t_ref['visibility'] = as_source_visibility( $t_ref['kind'], $t_ref['bug_id'], $t_ref['object_id'], $t_part );
 		$t_refs[] = $t_ref;
@@ -117,7 +116,7 @@ function as_approve( $p_project, $p_input ) {
 		 INSERT INTO mantis_plugin_attachment_search_citation
 		   (rule_id,position,kind,bug_id,object_id,quote,captured_body,visibility)
 		 SELECT version.id, refs.pos, refs.ref->>'kind', (refs.ref->>'bug_id')::integer,
-		   (refs.ref->>'object_id')::bigint, refs.ref->>'quote', refs.ref->>'body', refs.ref->'visibility'
+		   (refs.ref->>'object_id')::bigint, refs.ref->>'quote', refs.ref->>'quote', refs.ref->'visibility'
 		   FROM version, jsonb_array_elements(?::jsonb) WITH ORDINALITY AS refs(ref,pos)", $t_values
 	);
 }

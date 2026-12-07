@@ -79,7 +79,7 @@ writing role):
 * `mantis_plugin_attachment_search_part(id, source_key, message_hash, bug_id, locator, parent_locator, title, source_date, headers, media, status, blob_hash, body, error, retry_count, updated_at)`
 * `mantis_plugin_attachment_search_chunk(part_id, seq, content, tsvec)`
 
-The legacy table, `mw_tsvec` and all existing result links are unchanged. The
+The existing table names and result links are stable. The
 plugin deliberately does not create the EML tables: keeping them owned by the
 indexer's database role avoids write-permission surprises when the web user and
 the indexer user differ. Until the indexer has run once, the search page simply
@@ -87,7 +87,7 @@ omits EML results.
 
 ## Deployment order
 
-Back up the database, deploy the plugin (upgrade it in Mantis so `init()`
+Back up the database, deploy the plugin (enable it in Mantis so `init()`
 creates the materialized view), then run the indexer. The indexer creates the
 EML tables on its first run. Existing attachments are untouched; EML
 attachments that were already indexed as one flattened file are re-parsed on
@@ -108,6 +108,8 @@ Useful flags:
 * `-eml-max BYTES` — maximum size of one message (default 256 MiB).
 * `-retry` — re-extract only parts whose status is `retry`.
 * `-eml-only` — import `-eml` mail and skip the Mantis attachment walk.
+* `-refresh` — refresh the issue search view after indexing. Run as the view owner on PostgreSQL 12.
+* `-web-role NAME` — grant an explicit PostgreSQL role read access to the indexed tables and remove their public read grant. Run as the table owner.
 * `-no-eml` — keep the old behaviour and do not parse EML attachments found in Mantis.
 
 On a large instance, schedule the indexer (cron/systemd timer) with `flock`, as
@@ -164,14 +166,38 @@ extension is optional for installations that only use search and EML indexing.
   downloads. Ordinary search matches only the current message. Installations
   that used earlier versions can keep using their existing source and part IDs.
 
-The access check for bug-linked attachments now includes the owning note.
-Use the Mantis owner's database connection for the PHP schema initialization
-and refresh the materialized view with the Go worker. Keep the existing private
-`mantis` role grant if the PHP application and indexer use separate connections.
-The worker revokes old public table grants and refreshes the issue search view
-at the end of a normal run.
+The access check for bug-linked attachments includes the owning note. Search
+considers at most 1,000 ranked candidates, then applies Mantis visibility and
+the display limit. Very broad searches may omit lower-ranked hits.
 
-Import the original mail archive to move EML from an external SQLite database.
-This extension records Mantis source text at approval. Full historical states
-of issues before their first citation and SQLite-only rules are outside this
-migration.
+Indexing preserves existing PostgreSQL grants by default. In a split-role
+deployment, run the worker with `-web-role <actual_web_role>` as the owner of the
+indexed tables to grant that role access and revoke legacy `PUBLIC` access.
+The Mantis web role also needs permission to read `mw_tsvec`. Its owner can
+grant that role `SELECT` and revoke the legacy `PUBLIC` grant separately.
+
+View refresh is opt-in. If the worker runs without refresh privileges, schedule
+`REFRESH MATERIALIZED VIEW CONCURRENTLY mw_tsvec` separately as the view owner.
+A concurrent refresh needs a populated view and the unique index created by
+the PHP plugin. The worker's `-refresh` flag performs a normal refresh for an
+unpopulated view.
+
+Import the original directory or ZIP with `-eml` to reuse mail previously
+indexed by biztos-kb. The worker takes EML files as input. Historical SQLite
+rows require a separate migration. New citations retain only the approved
+quotation and its visibility metadata.
+
+The supported installation uses `sql/knowledge.sql`. If you ran the former
+experimental `install.sql`, removing its files does not remove its database
+triggers. After checking that those triggers belong to the experimental
+schema, a database owner can detach them while retaining the stored data:
+
+```sql
+BEGIN;
+DROP TRIGGER IF EXISTS as_capture ON public.mantis_bug_table;
+DROP TRIGGER IF EXISTS as_capture ON public.mantis_bug_text_table;
+DROP TRIGGER IF EXISTS as_capture ON public.mantis_bugnote_table;
+DROP TRIGGER IF EXISTS as_capture ON public.mantis_bugnote_text_table;
+DROP TRIGGER IF EXISTS as_file_change ON public.mantis_bug_file_table;
+COMMIT;
+```

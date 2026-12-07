@@ -70,15 +70,6 @@ var schemaStatements = []string{
 		PRIMARY KEY (part_id, seq))`,
 	`CREATE INDEX IF NOT EXISTS mantis_plugin_attachment_search_chunk_idx_tsvec
 		ON mantis_plugin_attachment_search_chunk USING GIN (tsvec)`,
-
-	`REVOKE SELECT ON mantis_plugin_attachment_search_table, mantis_plugin_attachment_search_blob,
-		mantis_plugin_attachment_search_source, mantis_plugin_attachment_search_part,
-		mantis_plugin_attachment_search_chunk FROM PUBLIC`,
-	`GRANT SELECT ON mantis_plugin_attachment_search_table TO mantis`,
-	`GRANT SELECT ON mantis_plugin_attachment_search_blob,
-		mantis_plugin_attachment_search_source,
-		mantis_plugin_attachment_search_part,
-		mantis_plugin_attachment_search_chunk TO mantis`,
 }
 
 func ensureSchema(ctx context.Context, conn *pgx.Conn) error {
@@ -88,4 +79,40 @@ func ensureSchema(ctx context.Context, conn *pgx.Conn) error {
 		}
 	}
 	return nil
+}
+
+// Preserve grants on existing installations unless the operator chooses the
+// application reader explicitly. Grant before revoking, in one transaction.
+func grantWebRead(ctx context.Context, conn *pgx.Conn, role string) error {
+	const tables = `mantis_plugin_attachment_search_table, mantis_plugin_attachment_search_blob,
+		mantis_plugin_attachment_search_source, mantis_plugin_attachment_search_part,
+		mantis_plugin_attachment_search_chunk`
+	var exists bool
+	if err := conn.QueryRow(ctx, "SELECT EXISTS(SELECT FROM pg_roles WHERE rolname=$1)", role).Scan(&exists); err != nil {
+		return fmt.Errorf("look up web role: %w", err)
+	}
+	if !exists {
+		return fmt.Errorf("web role %q does not exist", role)
+	}
+	var ownsTables bool
+	if err := conn.QueryRow(ctx, `SELECT coalesce(bool_and(coalesce(pg_has_role(c.relowner,'USAGE'),false)),false)
+		FROM unnest(string_to_array(regexp_replace($1,'\s','','g'),',')) AS t(name)
+		LEFT JOIN pg_class c ON c.oid=to_regclass(t.name)`, tables).Scan(&ownsTables); err != nil {
+		return fmt.Errorf("check indexed-table ownership: %w", err)
+	}
+	if !ownsTables {
+		return fmt.Errorf("-web-role requires the role that owns the indexed tables")
+	}
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, "GRANT SELECT ON "+tables+" TO "+pgx.Identifier{role}.Sanitize()); err != nil {
+		return fmt.Errorf("grant indexed-table access to %q: %w", role, err)
+	}
+	if _, err := tx.Exec(ctx, "REVOKE SELECT ON "+tables+" FROM PUBLIC"); err != nil {
+		return fmt.Errorf("revoke public indexed-table access: %w", err)
+	}
+	return tx.Commit(ctx)
 }
