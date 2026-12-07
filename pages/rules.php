@@ -2,6 +2,9 @@
 
 require_once( dirname( __DIR__ ) . '/core/knowledge_api.php' );
 auth_ensure_user_authenticated();
+if( !as_knowledge_ready() ) {
+	access_denied();
+}
 $t_project = as_project();
 $t_review = access_has_project_level( plugin_config_get( 'review_threshold', MANAGER, false, null, $t_project ), $t_project );
 $f_customer = gpc_get_string( 'customer', '' );

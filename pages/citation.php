@@ -2,6 +2,9 @@
 
 require_once( dirname( __DIR__ ) . '/core/knowledge_api.php' );
 auth_ensure_user_authenticated();
+if( !as_knowledge_ready() ) {
+	access_denied();
+}
 $t_project = as_project();
 $f_rule = gpc_get_int( 'rule' );
 $f_position = gpc_get_int( 'position' );

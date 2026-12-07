@@ -2,15 +2,18 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 )
 
 // schemaStatements is idempotent and may run on every indexer start. The PHP
-// plugin creates the materialized view and the legacy grants; the EML tables
-// are created here so the indexer's database role owns them and keeps write
-// access when the web user and the indexer user differ.
+// plugin creates the materialized view and the knowledge-base tables as the
+// Mantis database role. The legacy and EML tables are created here so the
+// indexer's database role owns them and keeps write access when the web user
+// and the indexer user differ.
 //
 // Prefixes are kept short enough for PostgreSQL's 63-byte identifier limit.
 var schemaStatements = []string{
@@ -81,12 +84,21 @@ func ensureSchema(ctx context.Context, conn *pgx.Conn) error {
 	return nil
 }
 
-// Preserve grants on existing installations unless the operator chooses the
-// application reader explicitly. Grant before revoking, in one transaction.
+var indexedTables = []string{
+	"mantis_plugin_attachment_search_table",
+	"mantis_plugin_attachment_search_blob",
+	"mantis_plugin_attachment_search_source",
+	"mantis_plugin_attachment_search_part",
+	"mantis_plugin_attachment_search_chunk",
+}
+
+// grantWebRead grants SELECT on each indexed table to role and revokes the
+// legacy PUBLIC grant. It must run as a role that can grant on every table:
+// the owner, a member of the owner role, or a superuser. Mixed ownership is
+// supported when the current role can act as each owner; otherwise the error
+// names the tables that need ALTER TABLE ... OWNER TO. The transaction makes
+// the grant set all-or-nothing.
 func grantWebRead(ctx context.Context, conn *pgx.Conn, role string) error {
-	const tables = `mantis_plugin_attachment_search_table, mantis_plugin_attachment_search_blob,
-		mantis_plugin_attachment_search_source, mantis_plugin_attachment_search_part,
-		mantis_plugin_attachment_search_chunk`
 	var exists bool
 	if err := conn.QueryRow(ctx, "SELECT EXISTS(SELECT FROM pg_roles WHERE rolname=$1)", role).Scan(&exists); err != nil {
 		return fmt.Errorf("look up web role: %w", err)
@@ -94,25 +106,43 @@ func grantWebRead(ctx context.Context, conn *pgx.Conn, role string) error {
 	if !exists {
 		return fmt.Errorf("web role %q does not exist", role)
 	}
-	var ownsTables bool
-	if err := conn.QueryRow(ctx, `SELECT coalesce(bool_and(coalesce(pg_has_role(c.relowner,'USAGE'),false)),false)
-		FROM unnest(string_to_array(regexp_replace($1,'\s','','g'),',')) AS t(name)
-		LEFT JOIN pg_class c ON c.oid=to_regclass(t.name)`, tables).Scan(&ownsTables); err != nil {
-		return fmt.Errorf("check indexed-table ownership: %w", err)
-	}
-	if !ownsTables {
-		return fmt.Errorf("-web-role requires the role that owns the indexed tables")
-	}
 	tx, err := conn.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
-	if _, err := tx.Exec(ctx, "GRANT SELECT ON "+tables+" TO "+pgx.Identifier{role}.Sanitize()); err != nil {
-		return fmt.Errorf("grant indexed-table access to %q: %w", role, err)
+	var missing, denied []string
+	for _, table := range indexedTables {
+		var owned bool
+		err := tx.QueryRow(ctx,
+			`SELECT coalesce(pg_has_role(c.relowner,'USAGE'),false)
+			   FROM pg_class c WHERE c.oid=to_regclass($1)`, table).Scan(&owned)
+		if errors.Is(err, pgx.ErrNoRows) {
+			missing = append(missing, table)
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("inspect %s: %w", table, err)
+		}
+		if !owned {
+			denied = append(denied, table)
+			continue
+		}
+		quoted := pgx.Identifier{table}.Sanitize()
+		if _, err := tx.Exec(ctx,
+			"GRANT SELECT ON "+quoted+" TO "+pgx.Identifier{role}.Sanitize()); err != nil {
+			return fmt.Errorf("grant %s to %q: %w", table, role, err)
+		}
+		if _, err := tx.Exec(ctx, "REVOKE SELECT ON "+quoted+" FROM PUBLIC"); err != nil {
+			return fmt.Errorf("revoke public %s: %w", table, err)
+		}
 	}
-	if _, err := tx.Exec(ctx, "REVOKE SELECT ON "+tables+" FROM PUBLIC"); err != nil {
-		return fmt.Errorf("revoke public indexed-table access: %w", err)
+	if len(missing) > 0 {
+		return fmt.Errorf("indexed tables missing: %s; run the indexer first", strings.Join(missing, ", "))
+	}
+	if len(denied) > 0 {
+		return fmt.Errorf("cannot grant on %s: run as the owner or unify ownership with ALTER TABLE ... OWNER TO <role>",
+			strings.Join(denied, ", "))
 	}
 	return tx.Commit(ctx)
 }

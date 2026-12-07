@@ -44,8 +44,12 @@ if( $f_seed ) {
 	}
 }
 $t_dismissed = array();
-if( $t_project && access_has_project_level( UPDATER, $t_project ) && db_table_exists( 'mantis_plugin_attachment_search_rule' ) ) {
+$t_knowledge = false;
+if( $t_project && access_has_project_level( UPDATER, $t_project ) ) {
 	require_once( dirname( __DIR__ ) . '/core/knowledge_api.php' );
+	$t_knowledge = as_knowledge_ready();
+}
+if( $t_knowledge ) {
 	echo '<p><a href="' . string_attribute( plugin_page( 'rules' ) . '&project=' . $t_project ) .
 		'">Üzleti szabályok</a> · <a href="' . string_attribute( plugin_page( 'topics' ) . '&project=' . $t_project ) .
 		'">Mentett témák</a></p>';

@@ -31,7 +31,7 @@ func Main() error {
 	flagEMLOnly := flag.Bool("eml-only", false, "import only -eml mail, do not walk Mantis attachments")
 	flagNoEML := flag.Bool("no-eml", false, "do not parse EML attachments found in Mantis (legacy behaviour)")
 	flagRefresh := flag.Bool("refresh", false, "refresh mw_tsvec after indexing (requires permission to refresh the view)")
-	flagWebRole := flag.String("web-role", "", "grant indexed-table SELECT to this PostgreSQL role and revoke PUBLIC SELECT")
+	flagWebRole := flag.String("web-role", "", "grant indexed-table SELECT to this PostgreSQL role and revoke PUBLIC SELECT (run as an owner)")
 	flag.Parse()
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()

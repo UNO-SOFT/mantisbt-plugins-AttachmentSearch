@@ -1,5 +1,7 @@
--- Install with the Mantis database role. Search and EML indexing can run
--- independently of these tables.
+-- Knowledge-base tables. The plugin applies the same statements automatically
+-- when its schema version reaches 4 (AttachmentSearchPlugin::init()). This file
+-- is the manual equivalent for provisioning outside Mantis; keep it in sync
+-- with core/schema.php. Apply with the Mantis database role.
 BEGIN;
 CREATE TABLE IF NOT EXISTS mantis_plugin_attachment_search_rule (
     id BIGSERIAL PRIMARY KEY,

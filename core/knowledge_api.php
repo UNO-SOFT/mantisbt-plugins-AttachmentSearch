@@ -14,6 +14,17 @@ function as_knowledge_one( $p_sql, $p_values ) {
 	return db_fetch_array( $t_result );
 }
 
+# The knowledge base is optional. Deny cleanly when the tables have not been
+# migrated yet or the web role cannot read them.
+function as_knowledge_ready() {
+	foreach( array( 'rule', 'citation', 'comment', 'topic', 'topic_ref' ) as $t_table ) {
+		if( !as_table_readable( 'mantis_plugin_attachment_search_' . $t_table ) ) {
+			return false;
+		}
+	}
+	return true;
+}
+
 function as_project( $p_review = false ) {
 	$t_project = gpc_get_int( 'project', helper_get_current_project() );
 	$t_threshold = $p_review ? plugin_config_get( 'review_threshold', MANAGER, false, null, $t_project ) : UPDATER;

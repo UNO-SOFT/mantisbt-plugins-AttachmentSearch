@@ -18,7 +18,8 @@ require_once( dirname( __DIR__ ) . '/core/source_api.php' );
 
 auth_ensure_user_authenticated();
 
-if( !db_table_exists( 'mantis_plugin_attachment_search_part' ) ) {
+if( !as_table_readable( 'mantis_plugin_attachment_search_part' ) ||
+	!as_table_readable( 'mantis_plugin_attachment_search_source' ) ) {
 	access_denied();
 }
 

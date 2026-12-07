@@ -79,16 +79,16 @@ writing role):
 * `mantis_plugin_attachment_search_part(id, source_key, message_hash, bug_id, locator, parent_locator, title, source_date, headers, media, status, blob_hash, body, error, retry_count, updated_at)`
 * `mantis_plugin_attachment_search_chunk(part_id, seq, content, tsvec)`
 
-The existing table names and result links are stable. The
-plugin deliberately does not create the EML tables: keeping them owned by the
-indexer's database role avoids write-permission surprises when the web user and
-the indexer user differ. Until the indexer has run once, the search page simply
-omits EML results.
+The existing table names and result links are stable. The plugin creates the
+knowledge-base tables (see below); it deliberately does not create the EML
+tables, keeping them owned by the indexer's database role to avoid
+write-permission surprises when the web user and the indexer user differ.
+Until the indexer has run once, the search page simply omits EML results.
 
 ## Deployment order
 
 Back up the database, deploy the plugin (enable it in Mantis so `init()`
-creates the materialized view), then run the indexer. The indexer creates the
+creates the materialized view and knowledge-base tables), then run the indexer. The indexer creates the
 EML tables on its first run. Existing attachments are untouched; EML
 attachments that were already indexed as one flattened file are re-parsed on
 the next run.
@@ -109,7 +109,7 @@ Useful flags:
 * `-retry` — re-extract only parts whose status is `retry`.
 * `-eml-only` — import `-eml` mail and skip the Mantis attachment walk.
 * `-refresh` — refresh the issue search view after indexing. Run as the view owner on PostgreSQL 12.
-* `-web-role NAME` — grant an explicit PostgreSQL role read access to the indexed tables and remove their public read grant. Run as the table owner.
+* `-web-role NAME` — grant an explicit PostgreSQL role read access to the indexed tables and remove their public read grant. Run as a role that can grant on every indexed table (owner or member of the owner role).
 * `-no-eml` — keep the old behaviour and do not parse EML attachments found in Mantis.
 
 On a large instance, schedule the indexer (cron/systemd timer) with `flock`, as
@@ -146,9 +146,14 @@ data. Apply the same retention and backup rules as for Mantis itself.
 ## Knowledge base
 
 Apply `psql -v ON_ERROR_STOP=1 -f sql/knowledge.sql` as the Mantis database role
-and deploy the PHP plugin, including `core/`. Select a Mantis project and open
-**Üzleti szabályok** or **Mentett témák** from AttachmentSearch. The schema
-extension is optional for installations that only use search and EML indexing.
+only when the Mantis role is not allowed to run the migration; normally the
+plugin creates the knowledge-base tables automatically when it is enabled or
+upgraded (schema version 4). If another role applies the file, grant the Mantis
+role `SELECT` on the new tables. Select a Mantis project and open
+**Üzleti szabályok** or **Mentett témák** from AttachmentSearch. The knowledge
+base is optional for installations that only use search and EML indexing; when
+its tables are missing or the web role cannot read them, the pages deny cleanly
+instead of showing a database error.
 
 - Search groups matches by Mantis issue or email and checks access before applying
   the group limit. Notes link to the Mantis note ID. **Hasonló ügyek** uses the
@@ -157,10 +162,13 @@ extension is optional for installations that only use search and EML indexing.
   Search results display the source type and numeric ID.
 - Managers can approve a scoped rule with an effective date, a decision date and
   one or more exact quotations. Each citation identifies its source by
-  `kind`, `bug_id` and `object_id`. For an imported email part, use `P`,
-  `0` and the part number printed next to the result. Mantis records the
-  signed-in reviewer and freezes the cited text. The register supports date
-  queries, withdrawals, comments and DokuWiki export.
+  `kind`, `bug_id` and `object_id`. For a standalone imported email part, use
+  `P`, `0` and the part number printed next to the result; standalone mail also
+  requires the configured `standalone_threshold` (global `ADMINISTRATOR` by
+  default), so only users at that level can cite or view it. Mantis records the
+  signed-in reviewer and stores the approved quotation with its visibility
+  metadata. The register supports date queries, withdrawals, comments and
+  DokuWiki export.
 - Standalone email keeps the existing global visibility threshold and archive
   namespace. Changed mail retains its previous part IDs for citations and
   downloads. Ordinary search matches only the current message. Installations
@@ -171,10 +179,16 @@ considers at most 1,000 ranked candidates, then applies Mantis visibility and
 the display limit. Very broad searches may omit lower-ranked hits.
 
 Indexing preserves existing PostgreSQL grants by default. In a split-role
-deployment, run the worker with `-web-role <actual_web_role>` as the owner of the
-indexed tables to grant that role access and revoke legacy `PUBLIC` access.
-The Mantis web role also needs permission to read `mw_tsvec`. Its owner can
-grant that role `SELECT` and revoke the legacy `PUBLIC` grant separately.
+deployment, run the worker with `-web-role <actual_web_role>` as a role that can
+grant on every indexed table (the owner, a member of the owner role, or a
+superuser). Grants are applied per table, so mixed ownership works when the
+worker can act as each owner; otherwise the error names the tables to unify with
+`ALTER TABLE ... OWNER TO`. The worker grants `SELECT` and revokes the legacy
+`PUBLIC` grant in one transaction. The Mantis web role also needs permission to
+read `mw_tsvec`; its owner can grant that separately.
+
+When the web role cannot read the optional legacy or EML tables, search omits
+those result types instead of failing; bug-text search continues to work.
 
 View refresh is opt-in. If the worker runs without refresh privileges, schedule
 `REFRESH MATERIALIZED VIEW CONCURRENTLY mw_tsvec` separately as the view owner.

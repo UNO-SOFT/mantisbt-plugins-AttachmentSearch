@@ -17,6 +17,30 @@ function as_get_part( $p_id ) {
 	return db_fetch_array( $t_result );
 }
 
+# PostgreSQL booleans arrive as true/false or 't'/'f' depending on the driver.
+function as_db_bool( $p_value ) {
+	return $p_value === true || $p_value === 1 || $p_value === '1' ||
+		$p_value === 't' || $p_value === 'true';
+}
+
+# True when the table exists and the current database role can SELECT from it.
+# Optional result sources are skipped when this is false, so a split-role
+# deployment degrades to the sources it can read instead of failing an SQL query.
+function as_table_readable( $p_table ) {
+	static $s_cache = array();
+	if( isset( $s_cache[$p_table] ) ) {
+		return $s_cache[$p_table];
+	}
+	db_param_push();
+	$t_result = db_query(
+		"SELECT has_table_privilege(to_regclass(" . db_param() . "::text), 'SELECT') AS readable",
+		array( $p_table )
+	);
+	$t_row = db_fetch_array( $t_result );
+	$s_cache[$p_table] = $t_row && as_db_bool( $t_row['readable'] ?? null );
+	return $s_cache[$p_table];
+}
+
 function as_can_read_bug( $p_id ) {
 	return bug_exists( $p_id ) &&
 		access_has_bug_level( config_get( 'view_bug_threshold', null, null, bug_get_field( $p_id, 'project_id' ) ), $p_id );

@@ -18,6 +18,7 @@ require_api( 'string_api.php');
 
 require_api( 'http_api.php' );
 require_once( __DIR__ . '/core/source_api.php' );
+require_once( __DIR__ . '/core/schema.php' );
 
 class AttachmentSearchPlugin extends MantisPlugin {
 
@@ -75,11 +76,14 @@ class AttachmentSearchPlugin extends MantisPlugin {
 	function init( ) {
 		# These statements are idempotent, but running DDL on every request is
 		# unnecessary. The EML tables belong to the Go indexer (the writing
-		# role), so they are deliberately not created here.
-		if( (int)plugin_config_get( 'schema_version', 0 ) >= 3 ) {
+		# role) and are deliberately not created here; the knowledge-base
+		# tables are created below because the Mantis role owns and uses them.
+		$t_version = (int)plugin_config_get( 'schema_version', 0 );
+		if( $t_version >= 4 ) {
 			return;
 		}
-		foreach( array(
+		if( $t_version < 3 ) {
+			foreach( array(
 "
 CREATE MATERIALIZED VIEW IF NOT EXISTS mw_tsvec AS 
   SELECT id AS bug_id, 'Bs' AS typ, id, to_tsvector('hungarian', summary) AS tsvec 
@@ -103,14 +107,31 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS mw_tsvec AS
 ",
 			"CREATE UNIQUE INDEX IF NOT EXISTS U_mw_tsvec ON mw_tsvec(bug_id, typ, id)", // kell a CONCURRENT REFRESH-hez
 			"CREATE INDEX IF NOT EXISTS mw_tsvec_gin ON mw_tsvec USING GIN (tsvec)",
-		) as $t_qry ) {
-			$t_result = db_query( $t_qry );
-			if( !$t_result ) {
-				db_error( $t_qry );
+			) as $t_qry ) {
+				$t_result = db_query( $t_qry );
+				if( !$t_result ) {
+					db_error( $t_qry );
+				}
 			}
 		}
-		# ACLs for an existing installation belong to its database operator.
-		plugin_config_set( 'schema_version', 3, NO_USER, ALL_PROJECTS );
+		# The knowledge-base tables are owned by the Mantis database role,
+		# which also reads and writes them from the plugin pages. If they were
+		# provisioned manually, only record the version. If this role cannot
+		# create tables, leave the migration to the operator so search and EML
+		# indexing keep working; the knowledge pages deny cleanly until then.
+		if( as_knowledge_tables_present() ) {
+			plugin_config_set( 'schema_version', 4, NO_USER, ALL_PROJECTS );
+			return;
+		}
+		if( as_can_create_table() ) {
+			foreach( as_knowledge_schema_statements() as $t_qry ) {
+				$t_result = db_query( $t_qry );
+				if( !$t_result ) {
+					db_error( $t_qry );
+				}
+			}
+			plugin_config_set( 'schema_version', 4, NO_USER, ALL_PROJECTS );
+		}
   	}
 
 	function do_query( $p_query, $p_limit = 10, $p_exclude_bug = 0, $p_dismissed = array(), $p_project = 0 ) {
@@ -122,58 +143,64 @@ CREATE MATERIALIZED VIEW IF NOT EXISTS mw_tsvec AS
 		# Highlight markers are replaced with <b> after HTML-escaping the
 		# headline, so document contents cannot inject markup.
 		$t_headline = "ts_headline('hungarian', A.document, query, 'StartSel=[[[HL]]], StopSel=[[[/HL]]], MaxWords=30, MinWords=10')";
-		# The EML tables are created by the Go indexer. Until it has run once,
-		# search still works on the legacy attachment table.
-		$t_legacy = '';
-		if( db_table_exists( 'mantis_plugin_attachment_search_table' ) ) {
-			$t_legacy = "
-UNION ALL
-SELECT B.bug_id, 'F' AS typ, A.file_id AS id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank, 
+		# Build only the branches the current database role can read. The EML
+		# and legacy tables are optional; a split-role deployment that has not
+		# granted them yet still gets bug-text search instead of an SQL error.
+		$t_branches = array();
+		if( as_table_readable( 'mw_tsvec' ) ) {
+			$t_branches[] = "
+SELECT A.bug_id AS bug_id, A.typ, A.id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank, 
+       B.summary AS document, NULL::text AS source_key, NULL::text AS source_kind, NULL::integer AS file_id
+  FROM mw_tsvec A INNER JOIN mantis_bug_table B ON B.id = A.id, query
+  WHERE A.tsvec @@ query AND A.typ = 'Bs'";
+			$t_branches[] = "
+SELECT A.bug_id, A.typ, A.id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank, 
+       B.description AS document, NULL::text AS source_key, NULL::text AS source_kind, NULL::integer AS file_id
+  FROM mw_tsvec A INNER JOIN mantis_bug_text_table B ON B.id = A.id, query
+  WHERE A.tsvec @@ query AND A.typ = 'Td'";
+			$t_branches[] = "
+SELECT A.bug_id, A.typ, A.id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank, 
+       B.additional_information AS document, NULL::text AS source_key, NULL::text AS source_kind, NULL::integer AS file_id
+  FROM mw_tsvec A INNER JOIN mantis_bug_text_table B ON B.id = A.id, query
+  WHERE A.tsvec @@ query AND A.typ = 'Ta'";
+			$t_branches[] = "
+SELECT A.bug_id, A.typ, A.id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank, 
+       B.steps_to_reproduce AS document, NULL::text AS source_key, NULL::text AS source_kind, NULL::integer AS file_id
+  FROM mw_tsvec A INNER JOIN mantis_bug_text_table B ON B.id = A.id, query
+  WHERE A.tsvec @@ query AND A.typ = 'Ts'";
+			$t_branches[] = "
+SELECT A.bug_id, A.typ, N.id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank,
+       B.note AS document, NULL::text AS source_key, NULL::text AS source_kind, NULL::integer AS file_id
+  FROM mw_tsvec A INNER JOIN mantis_bugnote_text_table B ON B.id = A.id
+       INNER JOIN mantis_bugnote_table N ON N.bugnote_text_id = B.id AND N.bug_id = A.bug_id, query
+  WHERE A.tsvec @@ query AND A.typ = 'N'";
+		}
+		if( as_table_readable( 'mantis_plugin_attachment_search_table' ) ) {
+			$t_branches[] = "
+SELECT B.bug_id, 'F' AS typ, A.file_id AS id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank,
        A.content AS document, NULL::text AS source_key, NULL::text AS source_kind, B.id AS file_id
-  FROM mantis_plugin_attachment_search_table A 
+  FROM mantis_plugin_attachment_search_table A
        INNER JOIN mantis_bug_file_table B ON B.id = A.file_id, query
   WHERE A.tsvec @@ query";
 		}
-		$t_parts = '';
-		if( db_table_exists( 'mantis_plugin_attachment_search_chunk' ) ) {
-			$t_parts = "
-UNION ALL
-SELECT P.bug_id, 'P' AS typ, P.id AS id, ROUND(ts_rank_cd(C.tsvec, query, 16)*100) AS rank, 
+		if( as_table_readable( 'mantis_plugin_attachment_search_chunk' ) &&
+			as_table_readable( 'mantis_plugin_attachment_search_part' ) &&
+			as_table_readable( 'mantis_plugin_attachment_search_source' ) ) {
+			$t_branches[] = "
+SELECT P.bug_id, 'P' AS typ, P.id AS id, ROUND(ts_rank_cd(C.tsvec, query, 16)*100) AS rank,
        C.content AS document, P.source_key, S.source_kind, S.file_id
   FROM mantis_plugin_attachment_search_chunk C
        INNER JOIN mantis_plugin_attachment_search_part P ON P.id = C.part_id
        INNER JOIN mantis_plugin_attachment_search_source S ON S.source_key = P.source_key AND S.raw_hash = P.message_hash, query
   WHERE C.tsvec @@ query AND P.status = 'ok'";
 		}
+		if( !$t_branches ) {
+			return array();
+		}
 		db_param_push();
 		$t_qry = "
 WITH query AS (SELECT websearch_to_tsquery('hungarian', " . db_param() . ") AS query),
-matches AS (
-SELECT A.bug_id AS bug_id, A.typ, A.id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank, 
-       B.summary AS document, NULL::text AS source_key, NULL::text AS source_kind, NULL::integer AS file_id
-  FROM mw_tsvec A INNER JOIN mantis_bug_table B ON B.id = A.id, query
-  WHERE A.tsvec @@ query AND A.typ = 'Bs'
-UNION ALL
-SELECT A.bug_id, A.typ, A.id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank, 
-       B.description AS document, NULL::text AS source_key, NULL::text AS source_kind, NULL::integer AS file_id
-  FROM mw_tsvec A INNER JOIN mantis_bug_text_table B ON B.id = A.id, query
-  WHERE A.tsvec @@ query AND A.typ = 'Td'
-UNION ALL
-SELECT A.bug_id, A.typ, A.id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank, 
-       B.additional_information AS document, NULL::text AS source_key, NULL::text AS source_kind, NULL::integer AS file_id
-  FROM mw_tsvec A INNER JOIN mantis_bug_text_table B ON B.id = A.id, query
-  WHERE A.tsvec @@ query AND A.typ = 'Ta'
-UNION ALL
-SELECT A.bug_id, A.typ, A.id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank, 
-       B.steps_to_reproduce AS document, NULL::text AS source_key, NULL::text AS source_kind, NULL::integer AS file_id
-  FROM mw_tsvec A INNER JOIN mantis_bug_text_table B ON B.id = A.id, query
-  WHERE A.tsvec @@ query AND A.typ = 'Ts'
-UNION ALL
-SELECT A.bug_id, A.typ, N.id, ROUND(ts_rank_cd(A.tsvec, query, 16)*100) AS rank,
-       B.note AS document, NULL::text AS source_key, NULL::text AS source_kind, NULL::integer AS file_id
-  FROM mw_tsvec A INNER JOIN mantis_bugnote_text_table B ON B.id = A.id
-       INNER JOIN mantis_bugnote_table N ON N.bugnote_text_id = B.id AND N.bug_id = A.bug_id, query
-  WHERE A.tsvec @@ query AND A.typ = 'N'" . $t_legacy . $t_parts . "
+matches AS (" . implode( " UNION ALL ", $t_branches ) . "
 ),
 candidates AS MATERIALIZED (
   SELECT M.* FROM matches M LEFT JOIN {bug} B ON B.id = M.bug_id
