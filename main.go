@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/UNO-SOFT/zlog/v2"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -31,6 +32,8 @@ func Main() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 	tika := Tika{Context: ctx}
+	verbose := zlog.VerboseVar(1)
+	flag.Var(&verbose, "v", "verbosity")
 	flag.StringVar(&tika.URL, "tika", defaultTikaURL, "Tika URL")
 	flagEML := flag.String("eml", "", "import .eml files from a directory or ZIP archive")
 	flagEMLLabel := flag.String("eml-label", "", "stable source label for -eml (default: base name)")
@@ -41,6 +44,8 @@ func Main() error {
 	flagRefresh := flag.Bool("refresh", false, "refresh mw_tsvec after indexing (requires permission to refresh the view)")
 	flagWebRole := flag.String("web-role", "", "grant indexed-table SELECT to this PostgreSQL role and revoke PUBLIC SELECT (run as an owner)")
 	flag.Parse()
+	logger := zlog.NewLogger(zlog.MaybeConsoleHandler(&verbose, os.Stderr)).SLog()
+	slog.SetDefault(logger)
 	connString := flag.Arg(0)
 	if connString != "" && !strings.ContainsAny(connString, "=/ ") {
 		connString = "database=" + connString
