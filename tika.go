@@ -11,9 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -41,30 +42,68 @@ type Tika struct {
 func (a *Tika) Prepare() error {
 	var err error
 	a.prepareOnce.Do(func() {
-		if a.URL != "" {
+		if a.URL == "" {
+			a.URL = defaultTikaURL
+		}
+		var u *url.URL
+		if u, err = url.Parse(a.URL); err != nil {
 			return
 		}
-		a.URL = defaultTikaURL
 		// An already running server is common on development hosts; starting a
 		// second one only prints a bind error.
-		if conn, err := net.DialTimeout("tcp", "127.0.0.1:"+defaultTikaPort, time.Second); err == nil {
+		if conn, err := net.DialTimeout("tcp", u.Host, time.Second); err == nil {
 			conn.Close()
+			slog.Info("tika listens", "on", u.Host)
 			return
+		}
+		_, port, splitErr := net.SplitHostPort(u.Host)
+		if port == "" {
+			if splitErr != nil {
+				err = splitErr
+				return
+			}
+			port = "80"
 		}
 		var cmd *exec.Cmd
 		if _, err := os.Stat("/nix/store"); err == nil {
+			{ // smoke test
+				cmd := exec.CommandContext(a.Context, "nix-shell", "-p", "tika", "--run", "tika-server --help")
+				cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+				if err = cmd.Run(); err != nil {
+					panic(err)
+				}
+			}
 			cmd = exec.CommandContext(a.Context, "nix-shell", "-p", "tika", "--run",
-				"tika-server --noFork -h localhost -p "+defaultTikaPort)
+				"tika-server --noFork -h localhost -p "+port)
 		} else {
 			cmd = exec.CommandContext(a.Context, "podman", "run", "-ti",
-				"-p", "127.0.0.1:"+defaultTikaPort+":9998",
+				"-p", "127.0.0.1:"+port+":9998",
 				"docker.io/apache/tika:latest")
 		}
 		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
 		cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 		cmd.WaitDelay = 3 * time.Second
+		slog.Info("start tika", "cmd", cmd.Args)
 		if err := cmd.Start(); err != nil {
-			err = fmt.Errorf("start local Tika using nix-shell: %w", err)
+			err = fmt.Errorf("start local Tika: %w", err)
+		}
+		for iter := (&retry.Strategy{Delay: time.Second, MaxDuration: time.Minute, Factor: 1.5, MaxDelay: 5 * time.Second}).Start(); ; {
+			if conn, cErr := net.DialTimeout("tcp", u.Host, time.Second); cErr == nil {
+				conn.Close()
+				err = cErr
+				slog.Info("tika listens", "on", u.Host)
+				break
+			} else if !iter.Next(a.Context.Done()) {
+				err = cErr
+				break
+			} else if cmd.Process.Signal(os.Signal(syscall.Signal(0))) != nil {
+				err = cmd.Wait()
+				break
+			}
+			slog.Warn("subprocess does not respond")
+		}
+		if err != nil {
+			panic(err)
 		}
 	})
 	return err
@@ -82,9 +121,6 @@ type tikaResult struct {
 // TextFromFile extracts text from a file. An empty typ is detected from the first
 // bytes, as before.
 func (a *Tika) TextFromFile(ctx context.Context, fn, typ string) (tikaResult, error) {
-	if err := a.Prepare(); err != nil {
-		return tikaResult{}, err
-	}
 	if typ == "" {
 		fh, err := os.Open(fn)
 		if err != nil {
@@ -106,9 +142,6 @@ func (a *Tika) TextFromFile(ctx context.Context, fn, typ string) (tikaResult, er
 // mail parts, matching the biztos-kb importer: scanned PDFs stay searchable by
 // metadata only and are retried instead of spending minutes in Tesseract.
 func (a *Tika) TextFromMIME(ctx context.Context, typ string, data []byte) (tikaResult, error) {
-	if err := a.Prepare(); err != nil {
-		return tikaResult{}, err
-	}
 	if typ == "" {
 		typ = http.DetectContentType(data)
 	}
@@ -119,7 +152,7 @@ func (a *Tika) TextFromMIME(ctx context.Context, typ string, data []byte) (tikaR
 
 func (a *Tika) doRequest(ctx context.Context, typ string, open func() (io.ReadCloser, error), mail bool) (tikaResult, error) {
 	if err := a.Prepare(); err != nil {
-		return tikaResult{}, err
+		return tikaResult{}, fmt.Errorf("prepare tika: %w", err)
 	}
 	var result tikaResult
 
@@ -152,7 +185,7 @@ func (a *Tika) doRequest(ctx context.Context, typ string, open func() (io.ReadCl
 				resp.Body.Close()
 				resp = nil
 			}
-			log.Printf("WARN %v: %+v", req, err)
+			slog.Warn("doRequest", "request", req, "error", err)
 			if err != nil {
 				return fmt.Errorf("%w: %w", errRetry, err)
 			}
@@ -162,7 +195,7 @@ func (a *Tika) doRequest(ctx context.Context, typ string, open func() (io.ReadCl
 		} else if !errors.Is(err, errRetry) {
 			return result, err
 		} else if !iter.Next(ctx.Done()) {
-			log.Printf("ERROR: %+v", err)
+			slog.Error("doRequest", "error", err)
 			return result, err
 		}
 	}
@@ -193,10 +226,10 @@ func (a *Tika) doRequest(ctx context.Context, typ string, open func() (io.ReadCl
 		var encName string
 		if json.Unmarshal(b, &encName) == nil && encName != "" {
 			if enc, err := htmlindex.Get(encName); err != nil {
-				log.Printf("get encoding %q: %+v", encName, err)
+				slog.Error("get", "encoding", encName, "error", err)
 			} else {
 				if result.Content, err = enc.NewDecoder().String(result.Content); err != nil {
-					log.Printf("decode from %q: %+v", encName, err)
+					slog.Error("decode", "from", encName, "error", err)
 				}
 			}
 		}
