@@ -1,3 +1,7 @@
+// Copyright 2026 Tamás Gulácsi. All rights reserved.
+//
+// SPDX-License-Identifier: AGPL-3.0
+
 package main
 
 import (
@@ -8,9 +12,13 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"strings"
+	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -18,6 +26,49 @@ import (
 	"golang.org/x/text/encoding"
 	"golang.org/x/text/encoding/htmlindex"
 )
+
+const defaultTikaPort = "9998"
+const defaultTikaURL = "http://127.0.0.1:" + defaultTikaPort
+
+var prepareTikaOnce sync.Once
+
+type Tika struct {
+	Context     context.Context
+	URL         string
+	prepareOnce sync.Once
+}
+
+func (a *Tika) Prepare() error {
+	var err error
+	a.prepareOnce.Do(func() {
+		if a.URL != "" {
+			return
+		}
+		a.URL = defaultTikaURL
+		// An already running server is common on development hosts; starting a
+		// second one only prints a bind error.
+		if conn, err := net.DialTimeout("tcp", "127.0.0.1:"+defaultTikaPort, time.Second); err == nil {
+			conn.Close()
+			return
+		}
+		var cmd *exec.Cmd
+		if _, err := os.Stat("/nix/store"); err == nil {
+			cmd = exec.CommandContext(a.Context, "nix-shell", "-p", "tika", "--run",
+				"tika-server --noFork -h localhost -p "+defaultTikaPort)
+		} else {
+			cmd = exec.CommandContext(a.Context, "podman", "run", "-ti",
+				"-p", "127.0.0.1:"+defaultTikaPort+":9998",
+				"docker.io/apache/tika:latest")
+		}
+		cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+		cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
+		cmd.WaitDelay = 3 * time.Second
+		if err := cmd.Start(); err != nil {
+			err = fmt.Errorf("start local Tika using nix-shell: %w", err)
+		}
+	})
+	return err
+}
 
 var strategy = retry.Strategy{Delay: time.Second, MaxDelay: 5 * time.Second, MaxDuration: 30 * time.Second, Factor: 1.5}
 
@@ -28,9 +79,12 @@ type tikaResult struct {
 	Meta    map[string]json.RawMessage
 }
 
-// tikaFile extracts text from a file. An empty typ is detected from the first
+// TextFromFile extracts text from a file. An empty typ is detected from the first
 // bytes, as before.
-func tikaFile(ctx context.Context, tikaURL, fn, typ string) (tikaResult, error) {
+func (a *Tika) TextFromFile(ctx context.Context, fn, typ string) (tikaResult, error) {
+	if err := a.Prepare(); err != nil {
+		return tikaResult{}, err
+	}
 	if typ == "" {
 		fh, err := os.Open(fn)
 		if err != nil {
@@ -43,24 +97,30 @@ func tikaFile(ctx context.Context, tikaURL, fn, typ string) (tikaResult, error) 
 			typ = http.DetectContentType(a[:n])
 		}
 	}
-	return tikaRequest(ctx, tikaURL, typ, func() (io.ReadCloser, error) {
+	return a.doRequest(ctx, typ, func() (io.ReadCloser, error) {
 		return os.Open(fn)
 	}, false)
 }
 
-// tikaBytes extracts text from an in-memory MIME part. OCR is disabled for
+// TextFromMIME extracts text from an in-memory MIME part. OCR is disabled for
 // mail parts, matching the biztos-kb importer: scanned PDFs stay searchable by
 // metadata only and are retried instead of spending minutes in Tesseract.
-func tikaBytes(ctx context.Context, tikaURL, typ string, data []byte) (tikaResult, error) {
+func (a *Tika) TextFromMIME(ctx context.Context, typ string, data []byte) (tikaResult, error) {
+	if err := a.Prepare(); err != nil {
+		return tikaResult{}, err
+	}
 	if typ == "" {
 		typ = http.DetectContentType(data)
 	}
-	return tikaRequest(ctx, tikaURL, typ, func() (io.ReadCloser, error) {
+	return a.doRequest(ctx, typ, func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(data)), nil
 	}, true)
 }
 
-func tikaRequest(ctx context.Context, tikaURL, typ string, open func() (io.ReadCloser, error), mail bool) (tikaResult, error) {
+func (a *Tika) doRequest(ctx context.Context, typ string, open func() (io.ReadCloser, error), mail bool) (tikaResult, error) {
+	if err := a.Prepare(); err != nil {
+		return tikaResult{}, err
+	}
 	var result tikaResult
 
 	var resp *http.Response
@@ -71,7 +131,7 @@ func tikaRequest(ctx context.Context, tikaURL, typ string, open func() (io.ReadC
 				return err
 			}
 			defer body.Close()
-			req, err := http.NewRequestWithContext(ctx, "PUT", tikaURL+"/tika/text", body)
+			req, err := http.NewRequestWithContext(ctx, "PUT", a.URL+"/tika/text", body)
 			if err != nil {
 				return err
 			}

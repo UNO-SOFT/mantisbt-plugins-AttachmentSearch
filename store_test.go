@@ -1,3 +1,7 @@
+// Copyright 2026 Tamás Gulácsi. All rights reserved.
+//
+// SPDX-License-Identifier: AGPL-3.0
+
 package main
 
 import (
@@ -40,7 +44,7 @@ func TestIndexMailPostgres(t *testing.T) {
 		t.Fatalf("ensureSchema: %+v", err)
 	}
 
-	ix := &indexer{conn: conn, tikaURL: "http://127.0.0.1:1"}
+	ix := &indexer{conn: conn, tika: "http://127.0.0.1:1"}
 	src := mailSource{
 		key:   "eml:test:message.eml",
 		kind:  "eml",

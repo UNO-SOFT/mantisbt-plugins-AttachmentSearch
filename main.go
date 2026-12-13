@@ -1,3 +1,7 @@
+// Copyright 2026 Tamás Gulácsi. All rights reserved.
+//
+// SPDX-License-Identifier: AGPL-3.0
+
 package main
 
 import (
@@ -23,7 +27,10 @@ func main() {
 }
 
 func Main() error {
-	flagTika := flag.String("tika", "http://localhost:9998", "Tika URL")
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
+	defer cancel()
+	tika := Tika{Context: ctx}
+	flag.StringVar(&tika.URL, "tika", defaultTikaURL, "Tika URL")
 	flagEML := flag.String("eml", "", "import .eml files from a directory or ZIP archive")
 	flagEMLLabel := flag.String("eml-label", "", "stable source label for -eml (default: base name)")
 	flagEMLMax := flag.Int64("eml-max", 256<<20, "maximum size of a single .eml, in bytes")
@@ -33,8 +40,6 @@ func Main() error {
 	flagRefresh := flag.Bool("refresh", false, "refresh mw_tsvec after indexing (requires permission to refresh the view)")
 	flagWebRole := flag.String("web-role", "", "grant indexed-table SELECT to this PostgreSQL role and revoke PUBLIC SELECT (run as an owner)")
 	flag.Parse()
-	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer cancel()
 	connString := flag.Arg(0)
 	if connString != "" && !strings.ContainsAny(connString, "=/ ") {
 		connString = "database=" + connString
@@ -58,7 +63,7 @@ func Main() error {
 			return err
 		}
 	}
-	ix := &indexer{conn: iConn, tikaURL: *flagTika}
+	ix := &indexer{conn: iConn, tika: &tika}
 
 	var retryErr error
 	if *flagRetry {
@@ -135,7 +140,7 @@ func indexAttachments(ctx context.Context, qConn, iConn *pgx.Conn, ix *indexer, 
 		if pre, post, found := strings.Cut(typ, "/application/"); found {
 			typ = pre + "/" + post
 		}
-		res, err := tikaFile(ctx, ix.tikaURL, fn, typ)
+		res, err := ix.tika.TextFromFile(ctx, fn, typ)
 		if err != nil {
 			log.Printf("tikaFile(%q, %q): %+v", fn, typ, err)
 			continue

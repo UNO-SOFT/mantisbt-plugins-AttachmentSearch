@@ -1,3 +1,7 @@
+// Copyright 2026 Tamás Gulácsi. All rights reserved.
+//
+// SPDX-License-Identifier: AGPL-3.0
+
 package main
 
 import (
@@ -16,8 +20,8 @@ import (
 // separate connection (see main.go) so an open result set does not block the
 // transactional inserts performed while walking it.
 type indexer struct {
-	conn    *pgx.Conn
-	tikaURL string
+	conn *pgx.Conn
+	tika *Tika
 }
 
 type mailSource struct {
@@ -38,7 +42,7 @@ func hashBytes(data []byte) string {
 func (ix *indexer) extract(ctx context.Context, raw []byte, media string) (string, error) {
 	media, _, _ = strings.Cut(media, ";")
 	media = strings.TrimSpace(media)
-	res, err := tikaBytes(ctx, ix.tikaURL, media, raw)
+	res, err := ix.tika.TextFromMIME(ctx, media, raw)
 	if err != nil {
 		return "", err
 	}
