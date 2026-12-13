@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -20,8 +21,10 @@ import (
 // separate connection (see main.go) so an open result set does not block the
 // transactional inserts performed while walking it.
 type indexer struct {
-	conn *pgx.Conn
-	tika *Tika
+	conn        *pgx.Conn
+	tika        *Tika
+	concurrency int
+	mu          sync.Mutex
 }
 
 type mailSource struct {
@@ -76,9 +79,11 @@ func (ix *indexer) indexMail(ctx context.Context, src mailSource) error {
 	src.media = sanitizeUTF8(src.media)
 	rawHash := hashBytes(src.raw)
 	var previous string
+	ix.mu.Lock()
 	err := ix.conn.QueryRow(ctx,
 		`SELECT raw_hash FROM mantis_plugin_attachment_search_source WHERE source_key = $1`,
 		src.key).Scan(&previous)
+	ix.mu.Unlock()
 	switch {
 	case err == nil && previous == rawHash:
 		return nil
@@ -102,6 +107,8 @@ func (ix *indexer) indexMail(ctx context.Context, src mailSource) error {
 		}}
 	}
 
+	ix.mu.Lock()
+	defer ix.mu.Unlock()
 	tx, err := ix.conn.Begin(ctx)
 	if err != nil {
 		return err

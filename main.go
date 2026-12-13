@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/UNO-SOFT/zlog/v2"
@@ -31,10 +32,12 @@ func main() {
 func Main() error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
-	tika := Tika{Context: ctx}
+	tika := &Tika{Context: ctx}
+	ix := indexer{tika: tika}
 	verbose := zlog.VerboseVar(1)
 	flag.Var(&verbose, "v", "verbosity")
 	flag.StringVar(&tika.URL, "tika", defaultTikaURL, "Tika URL")
+	flag.IntVar(&ix.concurrency, "concurrency", runtime.GOMAXPROCS(-1)/2, "concurrency")
 	flagEML := flag.String("eml", "", "import .eml files from a directory or ZIP archive")
 	flagEMLLabel := flag.String("eml-label", "", "stable source label for -eml (default: base name)")
 	flagEMLMax := flag.Int64("eml-max", 256<<20, "maximum size of a single .eml, in bytes")
@@ -69,7 +72,7 @@ func Main() error {
 			return err
 		}
 	}
-	ix := &indexer{conn: iConn, tika: &tika}
+	ix.conn = iConn
 
 	var retryErr error
 	if *flagRetry {
@@ -85,7 +88,7 @@ func Main() error {
 	if *flagEMLOnly {
 		return retryErr
 	}
-	if err := indexAttachments(ctx, qConn, iConn, ix, *flagEMLMax, !*flagNoEML); err != nil {
+	if err := indexAttachments(ctx, qConn, iConn, &ix, *flagEMLMax, !*flagNoEML); err != nil {
 		return err
 	}
 	if *flagRefresh {

@@ -21,6 +21,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"golang.org/x/sync/errgroup"
 	"golang.org/x/text/encoding/charmap"
 )
 
@@ -52,7 +53,9 @@ func (ix *indexer) importMailPath(ctx context.Context, name, label string, maxSi
 }
 
 func (ix *indexer) importMailDir(ctx context.Context, root, label string, maxSize int64) error {
-	return filepath.WalkDir(root, func(name string, entry fs.DirEntry, walkErr error) error {
+	var grp errgroup.Group
+	grp.SetLimit(ix.concurrency)
+	err := filepath.WalkDir(root, func(name string, entry fs.DirEntry, walkErr error) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -72,14 +75,21 @@ func (ix *indexer) importMailDir(ctx context.Context, root, label string, maxSiz
 			slog.Error("readMailFile", "error", err)
 			return nil
 		}
-		return ix.indexMail(ctx, mailSource{
-			key:   "eml:" + label + ":" + filepath.ToSlash(rel),
-			kind:  "eml",
-			title: filepath.Base(name),
-			media: "message/rfc822",
-			raw:   raw,
+		grp.Go(func() error {
+			return ix.indexMail(ctx, mailSource{
+				key:   "eml:" + label + ":" + filepath.ToSlash(rel),
+				kind:  "eml",
+				title: filepath.Base(name),
+				media: "message/rfc822",
+				raw:   raw,
+			})
 		})
+		return nil
 	})
+	if err == nil {
+		err = grp.Wait()
+	}
+	return err
 }
 
 func (ix *indexer) importMailZIP(ctx context.Context, name, label string, maxSize int64) error {
@@ -92,6 +102,8 @@ func (ix *indexer) importMailZIP(ctx context.Context, name, label string, maxSiz
 	logger := slog.With("archive", name)
 	n, all := 0, len(archive.File)
 	ticker := time.NewTicker(30 * time.Second)
+	var grp errgroup.Group
+	grp.SetLimit(ix.concurrency)
 	for entry := range randIter(archive.File) {
 		n++
 		if err := ctx.Err(); err != nil {
@@ -140,22 +152,22 @@ func (ix *indexer) importMailZIP(ctx context.Context, name, label string, maxSiz
 			logger.Warn("skip oversized")
 			continue
 		}
-		if err := ix.indexMail(ctx, mailSource{
-			key:   "eml:" + label + ":" + entryName,
-			kind:  "eml",
-			title: path.Base(entryName),
-			media: "message/rfc822",
-			raw:   raw,
-		}); err != nil {
-			return err
-		}
+		grp.Go(func() error {
+			return ix.indexMail(ctx, mailSource{
+				key:   "eml:" + label + ":" + entryName,
+				kind:  "eml",
+				title: path.Base(entryName),
+				media: "message/rfc822",
+				raw:   raw,
+			})
+		})
 		select {
 		case <-ticker.C:
 			logger.Info("indexMail", "n", n, "all", all, "percent", float32(n*100)/float32(all))
 		default:
 		}
 	}
-	return nil
+	return grp.Wait()
 }
 
 func readMailFile(name string, maxSize int64) ([]byte, error) {
