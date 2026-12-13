@@ -182,7 +182,7 @@ func writeChunks(ctx context.Context, tx pgx.Tx, partID int64, body string) erro
 	if strings.TrimSpace(body) == "" {
 		return nil
 	}
-	chunks := splitAt(nil, body, 1<<20)
+	chunks := splitAt(nil, body, 1<<19)
 	for i, chunk := range chunks {
 		if i > 32767 {
 			return fmt.Errorf("part %d has too many chunks", partID)
