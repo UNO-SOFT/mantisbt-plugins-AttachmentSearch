@@ -10,7 +10,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"log"
+	"log/slog"
 	"os"
 	"path"
 	"path/filepath"
@@ -54,7 +54,7 @@ func (ix *indexer) importMailDir(ctx context.Context, root, label string, maxSiz
 			return err
 		}
 		if walkErr != nil {
-			log.Printf("WARN walk %q: %+v", name, walkErr)
+			slog.Warn("walk", "name", name, "error", walkErr)
 			return nil
 		}
 		if !entry.Type().IsRegular() || !strings.EqualFold(filepath.Ext(name), ".eml") {
@@ -66,7 +66,7 @@ func (ix *indexer) importMailDir(ctx context.Context, root, label string, maxSiz
 		}
 		raw, err := readMailFile(name, maxSize)
 		if err != nil {
-			log.Printf("WARN %+v", err)
+			slog.Error("readMailFile", "error", err)
 			return nil
 		}
 		return ix.indexMail(ctx, mailSource{
@@ -86,19 +86,21 @@ func (ix *indexer) importMailZIP(ctx context.Context, name, label string, maxSiz
 	}
 	defer archive.Close()
 
+	logger := slog.With("archive", name)
 	for _, entry := range archive.File {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		logger := logger.With("entry", entry.Name)
 		if entry.FileInfo().IsDir() {
 			continue
 		}
 		if entry.Mode()&fs.ModeSymlink != 0 {
-			log.Printf("WARN skip symlink %q in %q", entry.Name, name)
+			logger.Warn("skip symlink")
 			continue
 		}
 		if entry.Flags&0x1 != 0 {
-			log.Printf("WARN skip encrypted %q in %q", entry.Name, name)
+			logger.Warn("skip encrypted")
 			continue
 		}
 		entryName := entry.Name
@@ -107,29 +109,29 @@ func (ix *indexer) importMailZIP(ctx context.Context, name, label string, maxSiz
 		}
 		entryName = path.Clean(strings.ReplaceAll(entryName, `\`, "/"))
 		if entryName == "." || path.IsAbs(entryName) || entryName == ".." || strings.HasPrefix(entryName, "../") {
-			log.Printf("WARN skip unsafe name %q in %q", entry.Name, name)
+			slog.Warn("skip unsafe")
 			continue
 		}
 		if !strings.EqualFold(path.Ext(entryName), ".eml") {
 			continue
 		}
 		if entry.UncompressedSize64 > uint64(maxSize) {
-			log.Printf("WARN skip oversized %q in %q: %d bytes", entry.Name, name, entry.UncompressedSize64)
+			slog.Warn("skip oversized", "size", entry.UncompressedSize64)
 			continue
 		}
 		rc, err := entry.Open()
 		if err != nil {
-			log.Printf("WARN open %q in %q: %+v", entry.Name, name, err)
+			slog.Warn("open", "error", err)
 			continue
 		}
 		raw, err := io.ReadAll(io.LimitReader(rc, maxSize+1))
 		rc.Close()
 		if err != nil {
-			log.Printf("WARN read %q in %q: %+v", entry.Name, name, err)
+			slog.Warn("read", "error", err)
 			continue
 		}
 		if int64(len(raw)) > maxSize {
-			log.Printf("WARN skip oversized %q in %q", entry.Name, name)
+			slog.Warn("skip oversized", entry.Name)
 			continue
 		}
 		if err := ix.indexMail(ctx, mailSource{
@@ -199,6 +201,6 @@ func decodeLegacyName(raw string) string {
 	if best == "" {
 		return raw
 	}
-	log.Printf("decoded legacy ZIP name %q as %q", raw, best)
+	slog.Info("decoded legacy ZIP name", "raw", raw, "decoded", best)
 	return best
 }

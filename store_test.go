@@ -44,7 +44,7 @@ func TestIndexMailPostgres(t *testing.T) {
 		t.Fatalf("ensureSchema: %+v", err)
 	}
 
-	ix := &indexer{conn: conn, tika: "http://127.0.0.1:1"}
+	ix := &indexer{conn: conn, tika: &Tika{URL: "http://127.0.0.1:1"}}
 	src := mailSource{
 		key:   "eml:test:message.eml",
 		kind:  "eml",

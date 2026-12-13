@@ -10,7 +10,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
@@ -91,7 +91,7 @@ func (ix *indexer) indexMail(ctx context.Context, src mailSource) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		log.Printf("WARN parse mail %s: %+v", src.key, err)
+		slog.Warn("parse mail", "key", src.key, "error", err)
 		parts = []part{{
 			loc:    "mime.1",
 			title:  src.title,
@@ -213,8 +213,8 @@ func (ix *indexer) retry(ctx context.Context) error {
 		return err
 	}
 	type pending struct {
-		id    int64
 		media string
+		id    int64
 	}
 	var list []pending
 	for rows.Next() {
@@ -249,7 +249,7 @@ func (ix *indexer) retry(ctx context.Context) error {
 				  WHERE id = $1`, p.id, err.Error()); e != nil {
 				return e
 			}
-			log.Printf("WARN retry part %d (%s): %+v", p.id, p.media, err)
+			slog.Warn("retry", "part", p.id, "media", p.media, "error", err)
 			continue
 		}
 		body, err := ix.extract(ctx, raw, p.media)
@@ -261,7 +261,7 @@ func (ix *indexer) retry(ctx context.Context) error {
 				  WHERE id = $1`, p.id, err.Error()); e != nil {
 				return e
 			}
-			log.Printf("WARN retry part %d (%s): %+v", p.id, p.media, err)
+			slog.Warn("retry", "part", p.id, "media", p.media, "error", err)
 			continue
 		}
 		tx, err := ix.conn.Begin(ctx)
@@ -288,7 +288,7 @@ func (ix *indexer) retry(ctx context.Context) error {
 		if err = tx.Commit(ctx); err != nil {
 			return err
 		}
-		log.Printf("retried part %d (%s)", p.id, p.media)
+		slog.Info("retried", "part", p.id, "media", p.media)
 	}
 	if failed > 0 {
 		return fmt.Errorf("%d extractions still pending", failed)

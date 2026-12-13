@@ -31,8 +31,6 @@ import (
 const defaultTikaPort = "9998"
 const defaultTikaURL = "http://127.0.0.1:" + defaultTikaPort
 
-var prepareTikaOnce sync.Once
-
 type Tika struct {
 	Context     context.Context
 	URL         string
@@ -84,7 +82,7 @@ func (a *Tika) Prepare() error {
 		cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGTERM}
 		cmd.WaitDelay = 3 * time.Second
 		slog.Info("start tika", "cmd", cmd.Args)
-		if err := cmd.Start(); err != nil {
+		if err = cmd.Start(); err != nil {
 			err = fmt.Errorf("start local Tika: %w", err)
 		}
 		for iter := (&retry.Strategy{Delay: time.Second, MaxDuration: time.Minute, Factor: 1.5, MaxDelay: 5 * time.Second}).Start(); ; {
@@ -114,8 +112,8 @@ var strategy = retry.Strategy{Delay: time.Second, MaxDelay: 5 * time.Second, Max
 var errRetry = errors.New("retry")
 
 type tikaResult struct {
-	Content string `json:"X-TIKA:content"`
 	Meta    map[string]json.RawMessage
+	Content string `json:"X-TIKA:content"`
 }
 
 // TextFromFile extracts text from a file. An empty typ is detected from the first

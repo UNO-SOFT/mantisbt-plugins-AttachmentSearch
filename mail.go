@@ -12,7 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"mime"
 	"mime/multipart"
 	"mime/quotedprintable"
@@ -190,7 +190,7 @@ func (mp mailParser) document(ctx context.Context, p *part, media string) {
 	if err != nil {
 		p.status = "retry"
 		p.err = err.Error()
-		log.Printf("WARN extract document %s (%q, %s): %+v", p.loc, p.title, media, err)
+		slog.Warn("extract document", "document", p.loc, "title", p.title, "media", media, "error", err)
 		return
 	}
 	if len(body) > maxPartContent {

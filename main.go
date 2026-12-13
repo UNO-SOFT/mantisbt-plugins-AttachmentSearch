@@ -11,7 +11,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -22,7 +22,8 @@ import (
 
 func main() {
 	if err := Main(); err != nil {
-		log.Fatal(err)
+		slog.Error("Main", "error", err)
+		os.Exit(1)
 	}
 }
 
@@ -68,7 +69,7 @@ func Main() error {
 	var retryErr error
 	if *flagRetry {
 		if retryErr = ix.retry(ctx); retryErr != nil {
-			log.Printf("WARN retry: %+v", retryErr)
+			slog.Warn("retry", "error", retryErr)
 		}
 	}
 	if *flagEML != "" {
@@ -142,7 +143,7 @@ func indexAttachments(ctx context.Context, qConn, iConn *pgx.Conn, ix *indexer, 
 		}
 		res, err := ix.tika.TextFromFile(ctx, fn, typ)
 		if err != nil {
-			log.Printf("tikaFile(%q, %q): %+v", fn, typ, err)
+			slog.Warn("TextFromFile", "file", fn, "typ", typ, "error", err)
 			continue
 			// return fmt.Errorf("tikaFile(%q): %w", fn, err)
 		}
@@ -169,10 +170,11 @@ func indexAttachments(ctx context.Context, qConn, iConn *pgx.Conn, ix *indexer, 
 			}
 			if err = func() error {
 				for i, c := range content {
-					log.Println(fileID, i, len(c))
 					if _, err := tx.Exec(ctx, "insQry", fileID, i, buf.Bytes(), c); err != nil {
+						slog.Error("insert", "file", fileID, "i", i, "length", len(c), "error", err)
 						return fmt.Errorf("index attachment %d chunk %d (%d bytes): %w", fileID, i, len(c), err)
 					}
+					slog.Debug("insert", "file", fileID, "i", i, "length", len(c))
 				}
 				return nil
 			}(); err == nil {
@@ -184,11 +186,13 @@ func indexAttachments(ctx context.Context, qConn, iConn *pgx.Conn, ix *indexer, 
 			if rollbackErr := tx.Rollback(ctx); rollbackErr != nil {
 				return errors.Join(err, rollbackErr)
 			}
-			var ec interface{ SQLState() string }
-			if errors.As(err, &ec) && ec.SQLState() == "22021" {
+			if ec, ok := errors.AsType[interface {
+				error
+				SQLState() string
+			}](err); ok && ec.SQLState() == "22021" {
 				break
 			}
-			log.Printf("WARN %+v", err)
+			slog.Warn("indexAttachments", "error", err)
 		}
 	}
 	err = rows.Err()
@@ -213,8 +217,8 @@ func indexEMLAttachments(ctx context.Context, qConn *pgx.Conn, ix *indexer, maxS
 		return fmt.Errorf("%s: %w", qry, err)
 	}
 	type attachment struct {
-		fileID, bugID                        int
 		folder, diskfile, filename, fileType string
+		fileID, bugID                        int
 	}
 	var list []attachment
 	for rows.Next() {
@@ -238,7 +242,7 @@ func indexEMLAttachments(ctx context.Context, qConn *pgx.Conn, ix *indexer, maxS
 		}
 		raw, err := readMailFile(fn, maxSize)
 		if err != nil {
-			log.Printf("WARN EML attachment %d: %+v", a.fileID, err)
+			slog.Warn("EML attachment", "file", a.fileID, "error", err)
 			continue
 		}
 		title := a.filename
@@ -254,7 +258,7 @@ func indexEMLAttachments(ctx context.Context, qConn *pgx.Conn, ix *indexer, maxS
 			fileID: &a.fileID,
 			raw:    raw,
 		}); err != nil {
-			log.Printf("WARN index EML attachment %d: %+v", a.fileID, err)
+			slog.Warn("index EML attachment", "file", a.fileID, "error", err)
 		}
 	}
 	return nil
