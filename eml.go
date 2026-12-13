@@ -100,7 +100,9 @@ func (ix *indexer) importMailZIP(ctx context.Context, name, label string, maxSiz
 	defer archive.Close()
 
 	logger := slog.With("archive", name)
-	n, all := 0, len(archive.File)
+	n, lastN, all := 0, 0, len(archive.File)
+	start := time.Now()
+	var last time.Time
 	ticker := time.NewTicker(30 * time.Second)
 	var grp errgroup.Group
 	grp.SetLimit(ix.concurrency)
@@ -162,8 +164,18 @@ func (ix *indexer) importMailZIP(ctx context.Context, name, label string, maxSiz
 			})
 		})
 		select {
-		case <-ticker.C:
-			logger.Info("indexMail", "n", n, "all", all, "percent", float32(n*100)/float32(all))
+		case act := <-ticker.C:
+			gain := n - lastN
+			lastN = n
+			logger.Info("indexMail",
+				slog.Group("rank",
+					slog.Int("n", n), slog.Int("all", all), slog.Float64("percent", float64(n*100)/float64(all))),
+				slog.Group("speed",
+					slog.String("overall", fmt.Sprintf("%.03f1/s", float64(n)/float64(time.Since(start)/time.Second))),
+					slog.String("last", fmt.Sprintf("%.03f1/s", float64(gain)/float64(act.Sub(last)/time.Second))),
+				),
+			)
+			last = act
 		default:
 		}
 	}
